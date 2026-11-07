@@ -269,7 +269,7 @@ impl From<flatbuffers::InvalidFlatbuffer> for Error {
 /// surfaces `io::Error` at its boundaries can use `?` on flatstream results.
 ///
 /// The flatstream error becomes the I/O error's inner payload — recoverable via
-/// [`std::io::Error::get_ref`] / [`into_inner`](std::io::Error::into_inner), and
+/// [`std::io::Error::get_ref`] / `into_inner`, and
 /// forwarded by the I/O error's `Display`. An underlying [`ErrorKind::Io`]
 /// preserves its source kind, [`ErrorKind::UnexpectedEof`] maps to
 /// [`std::io::ErrorKind::UnexpectedEof`], and protocol/validation/durability

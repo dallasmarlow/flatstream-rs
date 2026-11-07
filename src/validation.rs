@@ -84,7 +84,8 @@ impl Default for TableRootValidator {
 impl Validator for TableRootValidator {
     #[inline]
     fn validate(&self, payload: &[u8]) -> Result<()> {
-        // Fast path trivial size sanity check; avoids constructing options for empty buffers.
+        // Bounds guard: a valid FlatBuffer begins with a 4-byte root offset,
+        // and the slice index below reads `payload[0..4]` directly.
         if payload.len() < 4 {
             return Err(Error::validation_failed(
                 self.name(),

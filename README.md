@@ -10,7 +10,7 @@ FlatStream is a small framing layer that adds stream boundaries and optional int
 
 ## TL;DR
 
-FlatStream is a small framing layer around FlatBuffers for streams (files/sockets). It writes and reads sequences of messages with a minimal header and optional checksums, while preserving zero-copy access to each FlatBuffer payload as a `&[u8]`.
+FlatStream is a small framing layer around FlatBuffers for streams (files/sockets). It writes and reads sequences of messages with a 4-byte length prefix and optional checksums, while preserving zero-copy access to each FlatBuffer payload as a `&[u8]`.
 
 Two claims, scoped precisely: **"zero-copy" refers to payload access** — payloads are yielded as borrowed slices out of the reader's reusable buffer with no second payload copy or deserialization. A generic `Read` source copies each frame once into that buffer; growth may allocate, while warmed high-water-mark processing allocates nothing. A borrowed-slice/mmap source path, copy-free after the source is mapped, is planned. **Dispatch is static** for framing, checksums, sync policy, and memory policy; the zero-sized `NoSync`/`NoMemoryPolicy` defaults compile away. Deliberate opt-in indirection remains only in `CompositeValidator` (one boxed call per composed validator; unmeasured) and `TypedValidator` (a function-pointer call).
 
@@ -359,7 +359,7 @@ repositories together:
 ```toml
 [dependencies]
 flatbuffers = "25.9.23" # Use the appropriate version
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "<reviewed-v0.2.8-commit>" }
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "5f0653e" }
 # Local integration alternative:
 # flatstream = { path = "../flatstream-rs" }
 ```
@@ -380,7 +380,7 @@ Data integrity checks (checksums) are optional and managed via feature flags.
 ```toml
 [dependencies]
 # Example: Installing with XxHash support
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "<reviewed-v0.2.8-commit>", features = ["xxhash"] }
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "5f0653e", features = ["xxhash"] }
 ```
 
 For comprehensive testing with all checksums enabled:
@@ -444,13 +444,13 @@ whose tag matches `rust-version` in `Cargo.toml`. From the repo root:
 docker run --rm \
   -v "$PWD":/opt -w /opt \
   -e CARGO_TARGET_DIR=/tmp/target \
-  rust:1.97.1-bookworm \
+  rust:1.99.0-bookworm \
   bash -c 'rustup component add rustfmt clippy >/dev/null 2>&1 || true; bash scripts/gate.sh'
 ```
 
 Two details matter:
 
-- **Pin the tag to `rust-version`** (`rust:1.97.1-bookworm`). The container's
+- **Pin the tag to `rust-version`** (`rust:1.99.0-bookworm`). The container's
   `rustc` then equals the declared MSRV, so every step runs on exactly the floor
   and the MSRV check reports `verified` instead of the "newer — floor not proven"
   note it prints on a newer toolchain.
@@ -1153,7 +1153,8 @@ use std::fs::File;
 use std::io::BufWriter;
 use flatstream::{StreamWriter, DefaultFramer};
 
-let file = File::create("telemetry.bin").unwrap();
+let path = std::env::temp_dir().join("telemetry.bin");
+let file = File::create(&path).unwrap();
 
 // WRONG: Unbuffered I/O, potentially slow due to excessive syscalls
 // let writer = StreamWriter::new(file, DefaultFramer);
@@ -1161,6 +1162,8 @@ let file = File::create("telemetry.bin").unwrap();
 // CORRECT: Buffered I/O
 let buffered_writer = BufWriter::new(file);
 let writer = StreamWriter::new(buffered_writer, DefaultFramer);
+# drop(writer);
+# let _ = std::fs::remove_file(path);
 ```
 
 ### Synchronous I/O

@@ -279,7 +279,9 @@ impl<C: Clock> MemoryPolicy for AdaptiveWatermarkPolicy<C> {
         current_capacity: usize,
     ) -> Option<ReclamationReason> {
         if last_message_size == 0 {
-            // Avoid division-by-zero style logic; treat as no signal
+            // A zero-byte payload carries no size-ratio signal; without this
+            // guard `0 * threshold == 0` would mark every non-empty buffer as
+            // over-provisioned.
             self.messages_since_over = 0;
             self.last_over_seen_at = None;
             return None;
