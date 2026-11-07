@@ -12,7 +12,7 @@ FlatStream is a small framing layer that adds stream boundaries and optional int
 
 FlatStream is a small framing layer around FlatBuffers for streams (files/sockets). It writes and reads sequences of messages with a 4-byte length prefix and optional checksums, while preserving zero-copy access to each FlatBuffer payload as a `&[u8]`.
 
-Two claims, scoped precisely: **"zero-copy" refers to payload access** — payloads are yielded as borrowed slices out of the reader's reusable buffer with no second payload copy or deserialization. A generic `Read` source copies each frame once into that buffer; growth may allocate, while warmed high-water-mark processing allocates nothing. A borrowed-slice/mmap source path, copy-free after the source is mapped, is planned. **Dispatch is static** for framing, checksums, sync policy, and memory policy; the zero-sized `NoSync`/`NoMemoryPolicy` defaults compile away. Deliberate opt-in indirection remains only in `CompositeValidator` (one boxed call per composed validator; unmeasured) and `TypedValidator` (a function-pointer call).
+Two claims, scoped precisely: **"zero-copy" refers to payload access** — payloads are yielded as borrowed slices with no second payload copy or deserialization. A generic `Read` source (`StreamReader<R, D>`) copies each frame once into its reusable buffer; growth may allocate, while warmed high-water-mark processing allocates nothing. When the complete wire stream already sits in borrowed memory (for example, a memory-mapped region or an already-resident slice), `SliceReader<'src, D>` parses directly over `&'src [u8]` and yields `&'src [u8]` payload subslices with zero payload copies and zero allocations from the first frame (note: loading a file with `std::fs::read` and then slice-reading it is not end-to-end copy-free because `fs::read` already copied the file into heap memory; see `docs/benchmark/FINDINGS_READ_PATH_COPY.md`). **Dispatch is static** for framing, checksums, sync policy, and memory policy; the zero-sized `NoSync`/`NoMemoryPolicy` defaults compile away. Deliberate opt-in indirection remains only in `CompositeValidator` (one boxed call per composed validator; unmeasured) and `TypedValidator` (a function-pointer call).
 
 ## Wire format (at a glance)
 
@@ -126,6 +126,7 @@ sequenceDiagram
 |---|---|
 | `StreamWriter<W, F>` | Writes messages using a `Framer` to a `Write` impl |
 | `StreamReader<R, D>` | Reads messages using a `Deframer` from a `Read` impl (yields `&[u8]`) |
+| `SliceReader<'src, D>` / `SliceDeframer` | Reads messages directly from a borrowed `&'src [u8]` slice (yields `&'src [u8]` with zero allocations; copy-free when the wire stream already sits in borrowed memory such as an mmap) |
 | `ReadFrame` / `read_frame_at` | Receipt-aware forward reads and zero-allocation-steady-state indexed lookup |
 | `Framer` | Defines how to encode `[len][opt checksum][payload]` |
 | `Deframer` | Defines how to decode `[len][opt checksum][payload]` |

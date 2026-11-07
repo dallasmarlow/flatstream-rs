@@ -1,7 +1,7 @@
 //! A generic, composable reader for `flatstream`.
 
 use crate::error::{Error, Result};
-use crate::framing::{Deframer, RetrySafeDeframer};
+use crate::framing::{Deframer, RetrySafeDeframer, SliceDeframer};
 use crate::policy::{MemoryPolicy, NoMemoryPolicy, ReclamationInfo};
 use crate::traits::StreamDeserialize;
 use crate::writer::FrameReceipt;
@@ -767,6 +767,349 @@ where
     }
 }
 
+/// A borrowed-slice reader for streaming messages directly from `&'src [u8]`.
+///
+/// `SliceReader` is the borrowed-memory twin of [`StreamReader`]. It is generic
+/// over any [`SliceDeframer`] strategy (`DefaultDeframer`, `ChecksumDeframer`,
+/// `ValidatingDeframer`, `ObserverDeframer`) and shares the exact bound,
+/// checksum, validation, observer, receipt, clean-EOF, torn-frame, and
+/// fail-stop poisoning semantics of the [`Read`] path.
+///
+/// **Copy-free scope**: `SliceReader` yields `&'src [u8]` payload subslices
+/// borrowed directly from `src` and allocates no internal buffer (zero heap
+/// allocations from the very first frame). This is end-to-end copy-free **only
+/// when the wire stream already resides in borrowed memory** (for example, a
+/// memory-mapped file or an in-memory buffer). Loading a file via
+/// `std::fs::read` and passing the resulting slice to `SliceReader` is *not*
+/// end-to-end copy-free because `fs::read` already copied the file into heap
+/// memory. For un-checksummed frames, eliminating the per-frame buffer copy
+/// removes nearly the entire in-memory read cost on larger payloads; under
+/// checksummed framing (such as CRC-32), checksum verification still scans every
+/// payload byte and dominates read time, so the primary benefit there is
+/// zero-allocation and `'src`-lifetime ergonomics rather than throughput.
+///
+/// **Lifetimes**: Unlike [`StreamReader`], whose returned `&[u8]` slices borrow
+/// the reader's internal scratch buffer only until the next read, payloads and
+/// [`ReadFrame<'src>`] values returned by `SliceReader` borrow directly from
+/// `src` with lifetime `'src` and remain valid across subsequent reads and even
+/// after the `SliceReader` is dropped.
+///
+/// ```rust
+/// use flatstream::{
+///     DefaultDeframer, DefaultFramer, Result, SliceReader, StreamWriter,
+/// };
+/// use std::io::Cursor;
+///
+/// # fn main() -> Result<()> {
+/// let mut wire = Vec::new();
+/// {
+///     let mut writer = StreamWriter::new(Cursor::new(&mut wire), DefaultFramer);
+///     writer.write(&"first")?;
+///     writer.write(&"second")?;
+///     writer.flush()?;
+/// }
+///
+/// let mut reader = SliceReader::new(&wire, DefaultDeframer::new());
+/// let first = reader.read_message()?.unwrap();
+/// let second = reader.read_message()?.unwrap();
+/// assert!(reader.read_message()?.is_none());
+///
+/// // Both payload slices borrow `wire` directly and stay live together.
+/// assert_eq!(flatbuffers::root::<&str>(first).unwrap(), "first");
+/// assert_eq!(flatbuffers::root::<&str>(second).unwrap(), "second");
+/// # Ok(())
+/// # }
+/// ```
+pub struct SliceReader<'src, D: SliceDeframer> {
+    src: &'src [u8],
+    deframer: D,
+    pos: usize,
+    start_offset: u64,
+    position_overflowed: bool,
+    poisoned: bool,
+}
+
+impl<'src, D: SliceDeframer> SliceReader<'src, D> {
+    /// Creates a new `SliceReader` over `src` with the given [`SliceDeframer`].
+    pub fn new(src: &'src [u8], deframer: D) -> Self {
+        Self {
+            src,
+            deframer,
+            pos: 0,
+            start_offset: 0,
+            position_overflowed: false,
+            poisoned: false,
+        }
+    }
+
+    /// Reads the next message as a borrowed subslice of `src`.
+    /// Returns `Ok(Some(payload))` on success, `Ok(None)` on clean EOF.
+    #[inline]
+    pub fn read_message(&mut self) -> Result<Option<&'src [u8]>> {
+        match self.read_message_with_receipt()? {
+            Some(frame) => Ok(Some(frame.payload)),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads one message and returns its borrowed payload with exact wire bounds.
+    ///
+    /// The receipt is measured from this reader's configured start offset and
+    /// matches [`StreamReader::read_message_with_receipt`] byte-for-byte.
+    #[inline]
+    pub fn read_message_with_receipt(&mut self) -> Result<Option<ReadFrame<'src>>> {
+        if self.poisoned {
+            return Err(Error::poisoned());
+        }
+        let start_pos = self.pos;
+        let frame_start = self.bytes_consumed();
+        match self.deframer.deframe_slice(self.src, &mut self.pos) {
+            Ok(Some(range)) => {
+                if self.pos <= start_pos || self.pos > self.src.len() {
+                    self.poisoned = true;
+                    return Err(Error::invalid_frame(
+                        "deframer returned an invalid slice position",
+                    ));
+                }
+                let Some(end_offset) = self.start_offset.checked_add(self.pos as u64) else {
+                    self.position_overflowed = true;
+                    self.poisoned = true;
+                    return Err(Error::from(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream position exceeds u64",
+                    )));
+                };
+                let Some(payload) = self.src.get(range) else {
+                    self.poisoned = true;
+                    return Err(Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    ));
+                };
+                Ok(Some(ReadFrame {
+                    payload,
+                    receipt: FrameReceipt {
+                        frame_start,
+                        wire_len: end_offset - frame_start,
+                    },
+                }))
+            }
+            Ok(None) => {
+                if self.pos != start_pos {
+                    self.poisoned = true;
+                    return Err(Error::unexpected_eof());
+                }
+                Ok(None)
+            }
+            Err(error) => {
+                self.pos = self.pos.min(self.src.len());
+                if self.start_offset.checked_add(self.pos as u64).is_none() {
+                    self.position_overflowed = true;
+                }
+                if self.pos != start_pos || self.position_overflowed {
+                    self.poisoned = true;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Processes all messages in the slice using a closure.
+    pub fn process_all<F>(&mut self, mut processor: F) -> Result<()>
+    where
+        F: FnMut(&'src [u8]) -> Result<()>,
+    {
+        while let Some(payload) = self.read_message()? {
+            processor(payload)?;
+        }
+        Ok(())
+    }
+
+    /// Processes every frame in the slice with its exact wire receipt.
+    pub fn process_all_with_receipt<F>(&mut self, mut processor: F) -> Result<()>
+    where
+        F: FnMut(ReadFrame<'src>) -> Result<()>,
+    {
+        while let Some(frame) = self.read_message_with_receipt()? {
+            processor(frame)?;
+        }
+        Ok(())
+    }
+
+    /// Returns an iterator-like object for manual message processing.
+    ///
+    /// Lifetimes: Each returned payload `&'src [u8]` borrows directly from the
+    /// underlying slice and remains valid for `'src`.
+    pub fn messages(&mut self) -> SliceMessages<'_, 'src, D> {
+        SliceMessages { reader: self }
+    }
+
+    /// Returns a typed iterator-like object yielding verified FlatBuffer roots
+    /// borrowed directly from `src`.
+    pub fn typed_messages<T>(&mut self) -> SliceTypedMessages<'_, 'src, D, T>
+    where
+        T: StreamDeserialize<'src>,
+    {
+        SliceTypedMessages {
+            reader: self,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Processes all messages in the slice, automatically deserializing them
+    /// into a strongly-typed FlatBuffer root object with lifetime `'src`.
+    pub fn process_typed<T, F>(&mut self, mut processor: F) -> Result<()>
+    where
+        T: StreamDeserialize<'src>,
+        F: FnMut(T::Root) -> Result<()>,
+    {
+        self.process_all(|payload| {
+            let root = T::from_payload(payload)?;
+            processor(root)
+        })
+    }
+
+    /// Processes all messages in the slice using unchecked FlatBuffer root access.
+    ///
+    /// # Safety
+    ///
+    /// Every payload in the stream must be a valid FlatBuffer for the expected
+    /// `T::Root`. This method skips FlatBuffers verification; invalid bytes may
+    /// cause panics or undefined behavior when followed by generated accessors.
+    #[cfg(feature = "unsafe_typed")]
+    pub unsafe fn process_typed_unchecked<T, F>(&mut self, mut processor: F) -> Result<()>
+    where
+        T: StreamDeserialize<'src>,
+        T::Root: flatbuffers::Follow<'src> + 'src,
+        F: FnMut(<T::Root as flatbuffers::Follow<'src>>::Inner) -> Result<()>,
+    {
+        self.process_all(|payload| {
+            let inner = unsafe { flatbuffers::root_unchecked::<T::Root>(payload) };
+            processor(inner)
+        })
+    }
+
+    /// Processes all messages and passes both the typed root and raw payload.
+    pub fn process_typed_with_payload<T, F>(&mut self, mut processor: F) -> Result<()>
+    where
+        T: StreamDeserialize<'src>,
+        F: FnMut(T::Root, &'src [u8]) -> Result<()>,
+    {
+        self.process_all(|payload| {
+            let root = T::from_payload(payload)?;
+            processor(root, payload)
+        })
+    }
+
+    /// Current absolute or stream-relative position in bytes.
+    ///
+    /// After a successful frame this is the offset where the next frame begins.
+    /// If a read fails mid-frame, it reflects bytes already consumed by that
+    /// failed attempt.
+    pub fn bytes_consumed(&self) -> u64 {
+        if self.position_overflowed {
+            u64::MAX
+        } else {
+            self.start_offset.saturating_add(self.pos as u64)
+        }
+    }
+
+    /// Whether an earlier failed read poisoned this reader.
+    ///
+    /// A sequential read that consumed part of a frame and then failed leaves
+    /// the slice cursor inside that frame, so later reads are rejected with
+    /// [`ErrorKind::Poisoned`](crate::ErrorKind::Poisoned). An error that
+    /// consumed zero bytes does not poison.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Sets the base used by [`bytes_consumed`](Self::bytes_consumed) and
+    /// receipts returned by [`read_message_with_receipt`](Self::read_message_with_receipt).
+    ///
+    /// Set this before reading when `src` begins at a nonzero stream offset.
+    /// Calling it after any read or after configuring a nonzero start offset
+    /// returns an error rather than silently rebasing subsequent receipts.
+    pub fn with_start_offset(mut self, offset: u64) -> Result<Self> {
+        if self.poisoned {
+            return Err(Error::poisoned());
+        }
+        if self.pos != 0 || self.start_offset != 0 || self.position_overflowed {
+            return Err(Error::invalid_frame(
+                "start offset must be configured before any stream I/O",
+            ));
+        }
+        self.start_offset = offset;
+        Ok(self)
+    }
+
+    /// Returns a reference to the deframer strategy.
+    pub fn deframer(&self) -> &D {
+        &self.deframer
+    }
+
+    /// Consumes the reader, returning the underlying source slice.
+    pub fn into_inner(self) -> &'src [u8] {
+        self.src
+    }
+}
+
+/// An iterator-like object for manual message processing over a [`SliceReader`].
+pub struct SliceMessages<'a, 'src, D: SliceDeframer> {
+    reader: &'a mut SliceReader<'src, D>,
+}
+
+impl<'a, 'src, D: SliceDeframer> SliceMessages<'a, 'src, D> {
+    /// Returns the next message in the slice.
+    #[inline]
+    pub fn next_message(&mut self) -> Result<Option<&'src [u8]>> {
+        self.reader.read_message()
+    }
+
+    /// Returns the next message with its exact wire receipt.
+    #[inline]
+    pub fn next_with_receipt(&mut self) -> Result<Option<ReadFrame<'src>>> {
+        self.reader.read_message_with_receipt()
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    #[inline]
+    pub fn next(&mut self) -> Result<Option<&'src [u8]>> {
+        self.next_message()
+    }
+}
+
+/// Typed iterator-like object yielding verified FlatBuffer roots from a [`SliceReader`].
+pub struct SliceTypedMessages<'a, 'src, D: SliceDeframer, T>
+where
+    T: StreamDeserialize<'src>,
+{
+    reader: &'a mut SliceReader<'src, D>,
+    _phantom: PhantomData<T>,
+}
+
+impl<'a, 'src, D: SliceDeframer, T> SliceTypedMessages<'a, 'src, D, T>
+where
+    T: StreamDeserialize<'src>,
+{
+    /// Returns the next typed root in the slice.
+    #[inline]
+    pub fn next_typed(&mut self) -> Result<Option<T::Root>> {
+        match self.reader.read_message()? {
+            Some(payload) => {
+                let root = T::from_payload(payload)?;
+                Ok(Some(root))
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    #[inline]
+    pub fn next(&mut self) -> Result<Option<T::Root>> {
+        self.next_typed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,5 +1349,110 @@ mod tests {
             }
             _ => panic!("Expected Io error"),
         }
+    }
+
+    #[test]
+    fn slice_reader_borrows_outlive_subsequent_reads_and_reader_drop() {
+        let (wire, expected) = write_stream(DefaultFramer, &["first", "second", "third"]);
+        let (first, second, third) = {
+            let mut reader = SliceReader::new(&wire, DefaultDeframer::new());
+            let f1 = reader.read_message_with_receipt().unwrap().unwrap();
+            let f2 = reader.read_message_with_receipt().unwrap().unwrap();
+            let f3 = reader.read_message_with_receipt().unwrap().unwrap();
+            assert!(reader.read_message().unwrap().is_none());
+            assert_eq!(reader.into_inner().len(), wire.len());
+            (f1, f2, f3)
+        };
+        assert_eq!(first.payload, &expected[0][..]);
+        assert_eq!(second.payload, &expected[1][..]);
+        assert_eq!(third.payload, &expected[2][..]);
+        assert_eq!(first.receipt.end(), second.receipt.frame_start);
+        assert_eq!(second.receipt.end(), third.receipt.frame_start);
+        assert_eq!(third.receipt.end(), wire.len() as u64);
+    }
+
+    #[test]
+    fn slice_reader_empty_and_start_offset_behavior_matches_stream_reader() {
+        let mut reader = SliceReader::new(&[], DefaultDeframer::new());
+        assert!(reader.read_message().unwrap().is_none());
+
+        let (wire, _) = write_stream(DefaultFramer, &["already read"]);
+        let mut reader = SliceReader::new(&wire, DefaultDeframer::new());
+        reader.read_message().unwrap().unwrap();
+        let err = match reader.with_start_offset(1_000) {
+            Ok(_) => panic!("rebasing after consumed bytes must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err.kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+    }
+
+    #[test]
+    fn slice_reader_zero_byte_failure_does_not_poison_and_retries() {
+        use std::cell::Cell;
+        use std::ops::Range;
+
+        struct FailOnceSliceDeframer {
+            inner: DefaultDeframer,
+            failed: Cell<bool>,
+        }
+
+        impl SliceDeframer for FailOnceSliceDeframer {
+            fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                if !self.failed.get() {
+                    self.failed.set(true);
+                    return Err(Error::from(std::io::Error::other("transient error")));
+                }
+                self.inner.deframe_slice(src, pos)
+            }
+        }
+
+        let (wire, expected) = write_stream(DefaultFramer, &["retry me"]);
+        let mut reader = SliceReader::new(
+            &wire,
+            FailOnceSliceDeframer {
+                inner: DefaultDeframer::new(),
+                failed: Cell::new(false),
+            },
+        );
+        let err = reader.read_message().expect_err("first read must fail");
+        assert!(matches!(err.kind(), crate::error::ErrorKind::Io(_)));
+        assert!(!reader.is_poisoned(), "zero consumed bytes must not poison");
+        assert_eq!(reader.bytes_consumed(), 0);
+
+        assert_eq!(reader.read_message().unwrap().unwrap(), &expected[0][..]);
+        assert!(reader.read_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn slice_reader_guards_against_custom_deframer_contract_violations_and_overflow() {
+        use std::ops::Range;
+
+        struct OutOfBoundsDeframer;
+        impl SliceDeframer for OutOfBoundsDeframer {
+            fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                *pos = src.len();
+                Ok(Some(0..src.len() + 1))
+            }
+        }
+
+        let (wire, _) = write_stream(DefaultFramer, &["frame"]);
+        let mut reader = SliceReader::new(&wire, OutOfBoundsDeframer);
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        assert!(reader.is_poisoned());
+
+        // Stream offset overflow past u64::MAX must poison and report u64::MAX.
+        let mut overflow_reader = SliceReader::new(&wire, DefaultDeframer::new())
+            .with_start_offset(u64::MAX - 2)
+            .unwrap();
+        let err = overflow_reader.read_message().unwrap_err();
+        assert!(matches!(err.kind(), crate::error::ErrorKind::Io(_)));
+        assert!(overflow_reader.is_poisoned());
+        assert_eq!(overflow_reader.bytes_consumed(), u64::MAX);
     }
 }

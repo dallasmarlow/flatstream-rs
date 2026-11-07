@@ -246,3 +246,63 @@ fn from_payload_invalid_and_empty() {
         _ => panic!("expected flatbuffers error"),
     }
 }
+
+#[test]
+fn slice_reader_typed_read_and_borrowed_roots() {
+    let data = build_string_messages(3);
+    // Roots borrow directly from `data` with lifetime `'src` and can be retained
+    // after the SliceReader is consumed.
+    let mut roots: Vec<&str> = Vec::new();
+    {
+        let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+        reader
+            .process_typed::<StrRoot, _>(|root| {
+                roots.push(root);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.into_inner().len(), data.len());
+    }
+    assert_eq!(roots, vec!["message 0", "message 1", "message 2"]);
+}
+
+#[test]
+fn slice_reader_typed_messages_and_with_payload() {
+    let data = build_string_messages(3);
+    let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+    let mut it = reader.typed_messages::<StrRoot>();
+    let mut collected = Vec::new();
+    while let Some(root) = it.next().unwrap() {
+        collected.push(root);
+    }
+    assert_eq!(collected, vec!["message 0", "message 1", "message 2"]);
+
+    let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+    let mut pairs = Vec::new();
+    reader
+        .process_typed_with_payload::<StrRoot, _>(|root, payload| {
+            assert_eq!(root, flatbuffers::root::<&str>(payload).unwrap());
+            pairs.push((root, payload));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pairs.len(), 3);
+}
+
+#[cfg(feature = "unsafe_typed")]
+#[test]
+fn slice_reader_process_typed_unchecked_skips_verification() {
+    let data = build_string_messages(3);
+    let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+    let mut roots = Vec::new();
+    // SAFETY: `build_string_messages` constructs valid `&str` FlatBuffer roots.
+    unsafe {
+        reader
+            .process_typed_unchecked::<StrRoot, _>(|root| {
+                roots.push(root);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(roots, vec!["message 0", "message 1", "message 2"]);
+}

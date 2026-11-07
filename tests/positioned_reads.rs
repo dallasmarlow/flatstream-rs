@@ -1,7 +1,7 @@
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    read_frame_at, DefaultDeframer, DefaultFramer, ErrorKind, FrameReceipt, StreamReader,
-    StreamWriter,
+    read_frame_at, DefaultDeframer, DefaultFramer, ErrorKind, FrameReceipt, SliceReader,
+    StreamReader, StreamWriter,
 };
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 
@@ -268,4 +268,94 @@ fn point_read_receipt_is_exact_through_retained_bufreader() {
 
     assert_eq!(frame.payload, expected[1]);
     assert_eq!(frame.receipt, receipts[1]);
+}
+
+#[test]
+fn slice_reader_forward_receipts_tile_the_stream_from_a_start_offset() {
+    let (wire, expected, original) = default_stream(&["first", "second", "third"]);
+    let base = 10_000;
+    let mut reader = SliceReader::new(&wire, DefaultDeframer::new())
+        .with_start_offset(base)
+        .unwrap();
+
+    // Hold borrowed ReadFrame<'src> entries across the whole pass (no .to_vec()).
+    let mut seen = Vec::new();
+    reader
+        .process_all_with_receipt(|frame| {
+            seen.push(frame);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(seen.len(), expected.len());
+    for i in 0..seen.len() {
+        assert_eq!(seen[i].payload, expected[i]);
+        assert_eq!(seen[i].receipt.frame_start, base + original[i].frame_start);
+        assert_eq!(seen[i].receipt.wire_len, original[i].wire_len);
+        if i > 0 {
+            assert_eq!(seen[i - 1].receipt.end(), seen[i].receipt.frame_start);
+        }
+    }
+    assert_eq!(reader.bytes_consumed(), base + wire.len() as u64);
+}
+
+#[test]
+fn slice_reader_subslice_point_reads_and_live_retry_match_read_frame_at() {
+    let (wire, expected, receipts) = default_stream(&["zero", "one", "two", "three"]);
+
+    for i in [3usize, 1, 0, 2] {
+        let start = receipts[i].frame_start as usize;
+        let mut reader = SliceReader::new(&wire[start..], DefaultDeframer::new())
+            .with_start_offset(receipts[i].frame_start)
+            .unwrap();
+        let frame = reader.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(frame.payload, expected[i]);
+        assert_eq!(frame.receipt, receipts[i]);
+        assert_eq!(reader.bytes_consumed(), receipts[i].end());
+    }
+
+    // Clean EOF at exact end of slice.
+    let mut eof_reader = SliceReader::new(&wire[wire.len()..], DefaultDeframer::new())
+        .with_start_offset(wire.len() as u64)
+        .unwrap();
+    assert!(eof_reader.read_message_with_receipt().unwrap().is_none());
+
+    // Incomplete live slice -> UnexpectedEof, then retry on grown slice succeeds.
+    let split = wire.len() - 3;
+    let start3 = receipts[3].frame_start as usize;
+    let mut partial = SliceReader::new(&wire[start3..split], DefaultDeframer::new())
+        .with_start_offset(receipts[3].frame_start)
+        .unwrap();
+    let err = partial.read_message_with_receipt().unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::UnexpectedEof));
+    assert!(partial.is_poisoned());
+    assert_eq!(partial.bytes_consumed(), split as u64);
+
+    let mut complete = SliceReader::new(&wire[start3..], DefaultDeframer::new())
+        .with_start_offset(receipts[3].frame_start)
+        .unwrap();
+    let frame = complete.read_message_with_receipt().unwrap().unwrap();
+    assert_eq!(frame.payload, expected[3]);
+    assert_eq!(frame.receipt, receipts[3]);
+}
+
+#[cfg(feature = "crc32")]
+#[test]
+fn slice_reader_checksum_receipts_include_the_checksum_width() {
+    use flatstream::{ChecksumDeframer, ChecksumFramer, Crc32};
+
+    let mut wire = Vec::new();
+    let mut builder = FlatBufferBuilder::new();
+    let expected = finish(&mut builder, "checked");
+    let receipt = {
+        let mut writer =
+            StreamWriter::new(Cursor::new(&mut wire), ChecksumFramer::new(Crc32::new()));
+        writer.write_finished_with_receipt(&mut builder).unwrap()
+    };
+
+    let mut reader = SliceReader::new(&wire, ChecksumDeframer::new(Crc32::new()));
+    let frame = reader.read_message_with_receipt().unwrap().unwrap();
+    assert_eq!(frame.payload, expected);
+    assert_eq!(frame.receipt, receipt);
+    assert!(reader.read_message_with_receipt().unwrap().is_none());
 }

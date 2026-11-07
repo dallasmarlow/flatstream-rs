@@ -4,6 +4,7 @@ use crate::checksum::Checksum;
 use crate::error::{Error, Result};
 use crate::validation::Validator;
 use std::io::{IoSlice, Read, Write};
+use std::ops::Range;
 
 /// Default maximum accepted payload length for the core deframers: the
 /// FlatBuffers maximum buffer size (2 GiB), so every valid FlatBuffer reads
@@ -280,6 +281,45 @@ fn read_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>, payload_len: usiz
         })
 }
 
+/// Slice-path twin of [`read_header`]: returns `Ok(None)` on clean EOF at a
+/// frame boundary (`*pos == src.len()`), and advances `*pos` to `src.len()`
+/// with `ErrorKind::UnexpectedEof` if a partial header (`1..header_len` bytes)
+/// is present.
+#[inline(always)]
+fn read_slice_header<'a>(
+    src: &'a [u8],
+    pos: &mut usize,
+    header_len: usize,
+) -> Result<Option<&'a [u8]>> {
+    let remaining = src.get(*pos..).ok_or_else(Error::unexpected_eof)?;
+    if remaining.is_empty() {
+        return Ok(None);
+    }
+    if remaining.len() < header_len {
+        *pos = src.len();
+        return Err(Error::unexpected_eof());
+    }
+    *pos += header_len;
+    Ok(Some(&remaining[..header_len]))
+}
+
+/// Slice-path twin of [`read_payload`]: returns the payload subslice range
+/// `start..end` within `src` and advances `*pos` to `end`, or advances `*pos`
+/// to `src.len()` with `ErrorKind::UnexpectedEof` if fewer than `payload_len`
+/// bytes remain.
+#[inline(always)]
+fn read_slice_payload(src: &[u8], pos: &mut usize, payload_len: usize) -> Result<Range<usize>> {
+    let start = *pos;
+    let remaining = src.get(start..).ok_or_else(Error::unexpected_eof)?;
+    if remaining.len() < payload_len {
+        *pos = src.len();
+        return Err(Error::unexpected_eof());
+    }
+    let end = start + payload_len;
+    *pos = end;
+    Ok(start..end)
+}
+
 /// A trait that defines how a message is deframed and read from a stream.
 ///
 /// Purpose: Parse a framed stream into payload lengths, validating headers and
@@ -336,6 +376,33 @@ pub trait Deframer {
 /// deframers opt in only when rewinding the source is sufficient to restore the
 /// decode state after that partial-frame failure.
 pub trait RetrySafeDeframer: Deframer {}
+
+/// A trait that defines how a message is deframed directly from a borrowed byte
+/// slice (`&[u8]`) without copying payload bytes into an intermediate buffer.
+///
+/// Purpose: Parse a framed byte slice into payload ranges (`Range<usize>`)
+/// within `src`, sharing the exact bound, checksum, validation, observer,
+/// clean-EOF, and torn-frame semantics of [`Deframer`] on the [`Read`] path.
+///
+/// **Copy-free scope**: Slice deframing avoids the per-frame payload copy only
+/// when the complete wire stream already resides in borrowed memory (for
+/// example, a memory-mapped region or an already-resident buffer). Loading a
+/// file with `std::fs::read` and then slice-reading it is *not* end-to-end
+/// copy-free because `fs::read` already copied the file into heap memory.
+///
+/// Implementations must consume at most one frame per call, must not read ahead
+/// into the next frame, and may return `Ok(None)` only when `*pos == src.len()`
+/// (zero bytes consumed at a clean frame boundary).
+pub trait SliceDeframer {
+    /// Parses one frame starting at `*pos` in `src`, advances `*pos` by the
+    /// bytes consumed, and returns the payload byte range `start..end` within
+    /// `src`.
+    ///
+    /// Returns `Ok(None)` on clean EOF at a frame boundary (`*pos == src.len()`);
+    /// EOF anywhere inside a frame advances `*pos` to `src.len()` and returns
+    /// `ErrorKind::UnexpectedEof`.
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>>;
+}
 
 /// The default deframing strategy for `[4-byte length | payload]` streams.
 ///
@@ -394,6 +461,19 @@ impl Deframer for DefaultDeframer {
         check_frame_len(payload_len, self.max_frame_len)?;
         read_payload(reader, buffer, payload_len)?;
         Ok(Some(payload_len))
+    }
+}
+
+impl SliceDeframer for DefaultDeframer {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        let Some(header) = read_slice_header(src, pos, 4)? else {
+            return Ok(None);
+        };
+        let payload_len = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        let range = read_slice_payload(src, pos, payload_len)?;
+        Ok(Some(range))
     }
 }
 
@@ -487,6 +567,23 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
     }
 }
 
+impl<C: Checksum> SliceDeframer for ChecksumDeframer<C> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        let header_len = 4 + C::SIZE;
+        let Some(header) = read_slice_header(src, pos, header_len)? else {
+            return Ok(None);
+        };
+        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        let expected = self.checksum_alg.read_bytes(&header[4..header_len]);
+
+        let range = read_slice_payload(src, pos, payload_len)?;
+        self.checksum_alg.verify(expected, &src[range.clone()])?;
+        Ok(Some(range))
+    }
+}
+
 impl<C: Checksum> RetrySafeDeframer for ChecksumDeframer<C> {}
 
 /// A composable adapter that enforces a maximum payload length for any framer.
@@ -543,14 +640,14 @@ impl<F: Framer, V: Validator> Framer for ValidatingFramer<F, V> {
     }
 }
 
-/// A composable adapter that adds validation to any `Deframer`.
+/// A composable adapter that adds validation to any `Deframer` or [`SliceDeframer`].
 #[derive(Debug, Clone, Copy)]
-pub struct ValidatingDeframer<D: Deframer, V: Validator> {
+pub struct ValidatingDeframer<D, V: Validator> {
     inner: D,
     validator: V,
 }
 
-impl<D: Deframer, V: Validator> ValidatingDeframer<D, V> {
+impl<D, V: Validator> ValidatingDeframer<D, V> {
     #[inline]
     pub fn new(inner: D, validator: V) -> Self {
         Self { inner, validator }
@@ -584,6 +681,20 @@ impl<D: Deframer, V: Validator> Deframer for ValidatingDeframer<D, V> {
             Some(n) => {
                 self.validator.validate(&buffer[..n])?;
                 Ok(Some(n))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<D: SliceDeframer, V: Validator> SliceDeframer for ValidatingDeframer<D, V> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        match self.inner.deframe_slice(src, pos)? {
+            Some(range) => {
+                let payload = src.get(range.clone()).ok_or_else(Error::unexpected_eof)?;
+                self.validator.validate(payload)?;
+                Ok(Some(range))
             }
             None => Ok(None),
         }
@@ -627,12 +738,12 @@ impl<F: Framer, C: Fn(&[u8])> Framer for ObserverFramer<F, C> {
 /// Callback timing: Invoked exactly once per frame, after inner deframing succeeds.
 // Same conditional derives as `ObserverFramer`: usable with fn-pointer callbacks.
 #[derive(Debug, Clone, Copy)]
-pub struct ObserverDeframer<D: Deframer, C: Fn(&[u8])> {
+pub struct ObserverDeframer<D, C: Fn(&[u8])> {
     inner: D,
     callback: C,
 }
 
-impl<D: Deframer, C: Fn(&[u8])> ObserverDeframer<D, C> {
+impl<D, C: Fn(&[u8])> ObserverDeframer<D, C> {
     pub fn new(inner: D, callback: C) -> Self {
         Self { inner, callback }
     }
@@ -663,6 +774,20 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
             Some(n) => {
                 (self.callback)(&buffer[..n]);
                 Ok(Some(n))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<D: SliceDeframer, C: Fn(&[u8])> SliceDeframer for ObserverDeframer<D, C> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        match self.inner.deframe_slice(src, pos)? {
+            Some(range) => {
+                let payload = src.get(range.clone()).ok_or_else(Error::unexpected_eof)?;
+                (self.callback)(payload);
+                Ok(Some(range))
             }
             None => Ok(None),
         }

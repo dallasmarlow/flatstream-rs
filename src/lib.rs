@@ -135,15 +135,16 @@ pub use durability::{
 pub use error::{Error, ErrorKind, Result};
 pub use framing::{
     BoundedFramer, DefaultDeframer, DefaultFramer, Deframer, DeframerExt, Framer, FramerExt,
-    ObserverDeframer, ObserverFramer, RetrySafeDeframer, ValidatingDeframer, ValidatingFramer,
-    DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
+    ObserverDeframer, ObserverFramer, RetrySafeDeframer, SliceDeframer, ValidatingDeframer,
+    ValidatingFramer, DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
 };
 pub use policy::{
     AdaptiveWatermarkPolicy, Clock, MemoryPolicy, MonotonicClock, NoMemoryPolicy, NoOpPolicy,
     ReclamationInfo, ReclamationReason, SizeThresholdPolicy,
 };
 pub use reader::{
-    read_frame_at, Messages, ReadFrame, ReaderMemoryPolicy, StreamReader, TypedMessages,
+    read_frame_at, Messages, ReadFrame, ReaderMemoryPolicy, SliceMessages, SliceReader,
+    SliceTypedMessages, StreamReader, TypedMessages,
 };
 pub use recover::{recover, recover_file, RecoveryEnd, RecoveryReport};
 pub use traits::StreamDeserialize;

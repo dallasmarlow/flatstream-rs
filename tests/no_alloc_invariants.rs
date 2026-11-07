@@ -154,6 +154,24 @@ fn zero_alloc_in_typed_paths() {
         while let Some(_root) = it.next().unwrap() {}
     });
     assert_eq!(n, 0, "steady-state typed_messages should not allocate");
+
+    // SliceReader: zero allocations from the very first frame (no warmup needed)
+    let n = count_allocs(|| {
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        sr.process_all(|_| Ok(())).unwrap();
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        let mut it = sr.messages();
+        while let Some(_p) = it.next().unwrap() {}
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        sr.process_typed::<StrRoot, _>(|_| Ok(())).unwrap();
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        let mut tit = sr.typed_messages::<StrRoot>();
+        while let Some(_root) = tit.next().unwrap() {}
+    });
+    assert_eq!(
+        n, 0,
+        "SliceReader raw and typed paths must allocate zero times without warmup"
+    );
 }
 
 #[test]

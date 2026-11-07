@@ -596,3 +596,70 @@ The two byte-identical `NoSync`-state `impl` blocks in `writer.rs` are merged,
 and two stale code comments referencing private planning material were
 removed. The §11 API additions are additive except `ErrorKind::Poisoned`,
 which is recorded in §9.
+
+## 12. Borrowed-Slice Reader (`SliceDeframer` and `SliceReader`, E5)
+
+**Problem.** `StreamReader<R: Read, D: Deframer>` copies each frame's payload
+once from `R` into its reusable high-water-mark `Vec<u8>`. For pipes, sockets,
+and streaming `Read` sources that copy is inherent to the `Read` trait. When
+the wire stream already resides in borrowed memory (an `mmap` region or an
+in-memory buffer), copying each frame into a scratch `Vec<u8>` is unnecessary
+and ties returned payload lifetimes to the next read call rather than to the
+underlying slice `'src`.
+
+**Measured payoff (`docs/benchmark/FINDINGS_READ_PATH_COPY.md`).** For
+un-checksummed frames ≥ 4 KiB, the per-frame `memcpy` is ~98–100% of an
+in-memory read, so borrowing directly from the wire slice removes nearly the
+entire in-memory read cost. Under CRC-32 framing, checksum verification scans
+every payload byte and dominates read time, so the copy is only ~12–17% of
+in-memory read cost; for checksummed streams the primary value is zero
+allocations from frame 0 and `'src`-lifetime payload slices, not a large
+throughput multiplier.
+
+**Honest copy-free scope.** `SliceReader` is end-to-end copy-free **only** when
+the wire stream already sits in borrowed memory (e.g., `mmap`). Loading a file
+with `std::fs::read` and passing the resulting slice to `SliceReader` is *not*
+end-to-end copy-free because `fs::read` already copied the file into heap
+memory.
+
+**Implemented surface.**
+
+```rust
+pub trait SliceDeframer {
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>>;
+}
+
+pub struct SliceReader<'src, D: SliceDeframer> { /* ... */ }
+pub struct SliceMessages<'a, 'src, D: SliceDeframer> { /* ... */ }
+pub struct SliceTypedMessages<'a, 'src, D: SliceDeframer, T: StreamDeserialize<'src>> { /* ... */ }
+```
+
+- `SliceDeframer` is implemented for `DefaultDeframer`, `ChecksumDeframer<C>`,
+  `ValidatingDeframer<D, V>`, and `ObserverDeframer<D, C>`.
+- `SliceReader<'src, D>` mirrors `StreamReader`'s full consumption surface:
+  `new`, `with_start_offset`, `read_message`, `read_message_with_receipt`,
+  `process_all`, `process_all_with_receipt`, `messages`, `typed_messages`,
+  `process_typed`, `process_typed_with_payload`, `process_typed_unchecked`
+  (`#[cfg(feature = "unsafe_typed")]`), `bytes_consumed`, `is_poisoned`,
+  `deframer`, and `into_inner`.
+- Every returned `&'src [u8]` payload and `ReadFrame<'src>` borrows directly
+  from `src` with lifetime `'src`, remaining valid across subsequent reads and
+  after the `SliceReader` itself is dropped.
+- Bound checks, checksum verification, validator execution, observer callbacks,
+  receipts, clean-EOF, torn-frame (`UnexpectedEof`), and fail-stop poisoning
+  match `StreamReader` byte-for-byte.
+
+**Verification.**
+
+- Exhaustive every-offset truncation sweeps (`tests/robustness_tests.rs`) run
+  against both `StreamReader` and `SliceReader` across `DefaultDeframer`,
+  `XxHash64`, `Crc32`, and `Crc16`, asserting identical frames, receipts, error
+  kinds, `bytes_consumed()`, and `is_poisoned()` at every byte cut.
+- Property-test parity (`tests/property_roundtrip.rs`) checks arbitrary wire
+  bytes and multi-frame streams with random cuts and bit flips across both
+  entry points.
+- Counting-allocator tests (`tests/allocation.rs`, `tests/no_alloc_invariants.rs`)
+  prove `SliceReader` allocates zero times from the very first frame (no warmup)
+  and zero times when constructed fresh per indexed subslice lookup.
+- `scripts/miri.sh` runs `--lib`, `positioned_reads`, `robustness_tests`, and
+  `stream_deserialize_integration_tests` with `--features all_checksums,unsafe_typed`.

@@ -23,7 +23,7 @@
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
     read_frame_at, DefaultDeframer, DefaultFramer, DeframerExt, Durable, Framer, PostWriteEvent,
-    PostWriteOutcome, StreamReader, StreamSerialize, StreamWriter, SyncEveryInterval,
+    PostWriteOutcome, SliceReader, StreamReader, StreamSerialize, StreamWriter, SyncEveryInterval,
     SyncEveryNFrames, SyncMode, TableRootValidator,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -664,5 +664,120 @@ fn a_growing_frame_reallocs_exactly_once_then_settles() {
             reallocs: 0
         },
         "the frame after growth must be free"
+    );
+}
+
+#[test]
+fn slice_reader_allocates_nothing_from_the_very_first_frame() {
+    // Unlike StreamReader, which grows an internal buffer on its first frames,
+    // SliceReader borrows directly from the source slice and must allocate
+    // zero times from frame 0 onward — even across growing payload sizes.
+    let mut bytes = Vec::new();
+    {
+        let mut builder = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        let mut writer = StreamWriter::new(&mut bytes, DefaultFramer);
+        for i in 0..MEASURED {
+            build(&mut builder, (i % 8 + 1) * 64);
+            writer.write_finished(&mut builder).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
+    let (counts, read) = measure(|| {
+        let mut reader = SliceReader::new(&bytes, DefaultDeframer::new());
+        let mut read = 0usize;
+        while let Some(frame) = reader.read_message_with_receipt().unwrap() {
+            read += frame.payload.len().min(1);
+        }
+        read
+    });
+
+    assert_eq!(read, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "SliceReader must allocate zero times from the first frame without warmup"
+    );
+}
+
+#[test]
+fn fresh_slice_reader_per_lookup_allocates_nothing() {
+    // Compare with `fresh_reader_per_lookup_allocates_each_time`: constructing a
+    // fresh SliceReader over an indexed subslice has no internal Vec<u8> and
+    // must allocate zero times per point lookup.
+    let mut bytes = Vec::new();
+    let receipt;
+    {
+        let mut builder = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        build(&mut builder, MAX_PAYLOAD);
+        let mut writer = StreamWriter::new(&mut bytes, DefaultFramer);
+        receipt = writer.write_finished_with_receipt(&mut builder).unwrap();
+    }
+
+    let start = receipt.frame_start as usize;
+    let (counts, touched) = measure(|| {
+        let mut touched = 0usize;
+        for _ in 0..MEASURED {
+            let mut reader = SliceReader::new(&bytes[start..], DefaultDeframer::new())
+                .with_start_offset(receipt.frame_start)
+                .unwrap();
+            let frame = reader.read_message_with_receipt().unwrap().unwrap();
+            touched += frame.payload.len().min(1);
+        }
+        touched
+    });
+
+    assert_eq!(touched, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "fresh SliceReader per lookup"
+    );
+}
+
+#[cfg(feature = "crc32")]
+#[test]
+fn checksummed_validating_slice_reader_allocates_nothing_without_warmup() {
+    use flatstream::{ChecksumDeframer, ChecksumFramer, Crc32};
+
+    let table = {
+        let mut b = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        let start = b.start_table();
+        let root = b.end_table(start);
+        b.finish(root, None);
+        b.finished_data().to_vec()
+    };
+
+    let mut bytes = Vec::new();
+    let framer = ChecksumFramer::new(Crc32::new());
+    for _ in 0..MEASURED {
+        framer.frame_and_write(&mut bytes, &table).unwrap();
+    }
+
+    let (counts, read) = measure(|| {
+        let deframer =
+            ChecksumDeframer::new(Crc32::new()).with_validator(TableRootValidator::new());
+        let mut reader = SliceReader::new(&bytes, deframer);
+        let mut read = 0usize;
+        while let Some(payload) = reader.read_message().unwrap() {
+            read += payload.len().min(1);
+        }
+        read
+    });
+
+    assert_eq!(read, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "checksummed + validating SliceReader without warmup"
     );
 }
