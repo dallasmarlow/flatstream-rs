@@ -28,6 +28,15 @@ scripts/bench_isolated.sh a3_read_copy_default read_path_copy 'default/' -- --fe
 scripts/bench_isolated.sh a3_read_copy_crc32   read_path_copy 'crc32/'   -- --features crc32 --locked
 scripts/bench_isolated.sh a3_read_copy_crc32_recheck read_path_copy 'crc32/262144B' -- --features crc32 --locked
 
+# A6/A7/A8/A9 isolated collections:
+scripts/bench_isolated.sh a6_agent_memory_pressure agent_workloads 'agent_workloads/memory_pressure' -- --features comparative_bench,all_checksums --locked
+scripts/bench_isolated.sh a7_comparative_small     comparative_benchmarks 'Small Dataset' -- --features comparative_bench --locked
+scripts/bench_isolated.sh a7_comparative_large     comparative_benchmarks 'Large Dataset' -- --features comparative_bench --locked
+scripts/bench_isolated.sh a7_simple_numeric        simple_benchmarks      'Simple Streams \(Numeric\)' -- --features comparative_bench --locked
+scripts/bench_isolated.sh a7_simple_string         simple_benchmarks      'Simple Streams \(String16\)' -- --features comparative_bench --locked
+scripts/bench_isolated.sh a8_bufread_eof_probe     read_path_copy         'A8 BufRead EOF Probe' -- --features crc32 --locked
+scripts/bench_isolated.sh a9_write_batch           sync_policy            'A9 Write Batch Adjudication' -- --locked
+
 # Required rechecks recorded by the findings docs:
 scripts/bench_isolated.sh a1_64b_recheck       write_pipeline_decomposition 64B -- --features crc32 --locked
 scripts/bench_isolated.sh e1_file_recheck      vectored_framing 'file/default' -- --features crc32 --locked
@@ -83,6 +92,13 @@ same-revision recollection.
 | `d_point_read_counted.txt` | `FINDINGS_POSITIONED_READS.md` | corrected counted point-read snapshot |
 | `a4_compressible_*.txt` | `FINDINGS_COMPRESSION_FEASIBILITY.md` | complete; three sizes plus required 64 KiB recheck |
 | `a4_incompressible_*.txt` | `FINDINGS_COMPRESSION_FEASIBILITY.md` | complete; three deterministic control sizes |
+| `a6_agent_memory_pressure.txt` | `BENCHMARKING_GUIDE.md` | complete; consolidated `agent_workloads/memory_pressure` verification |
+| `a7_comparative_small.txt` | `FINDINGS_COMPARATIVE.md` | complete; `Small Dataset (100 events)` workflow + equal-work field consumption |
+| `a7_comparative_large.txt` | `FINDINGS_COMPARATIVE.md` | complete; `Large Dataset (~2.4 MiB)` workflow + equal-work field consumption |
+| `a7_simple_numeric.txt` | `FINDINGS_COMPARATIVE.md` | complete; `Simple Streams (Numeric)` write+read and read-only isolation |
+| `a7_simple_string.txt` | `FINDINGS_COMPARATIVE.md` | complete; `Simple Streams (String16)` write+read and read-only isolation |
+| `a8_bufread_eof_probe.txt` | `FINDINGS_BUFREAD_EOF_PROBE.md` | complete; `A8 BufRead EOF Probe` 64 B and 4 KiB default/CRC-32 comparison |
+| `a9_write_batch.txt` | `FINDINGS_WRITE_BATCH.md` | complete; `A9 Write Batch Adjudication` per-message vs batch sizes 8, 32, 128 |
 
 Criterion snapshots above were collected one group at a time on the same Apple
 M4 / macOS / Rust 1.97.1 environment stamped in each file. Instruction counts

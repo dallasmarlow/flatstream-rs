@@ -1345,46 +1345,55 @@ fn write_expert<W: std::io::Write, T: StreamSerialize>(
 - [ ] **Consider custom allocators** for specialized memory management
 - [ ] **Profile and/or benchmark before optimizing** (the simple mode might be enough!)
 
-## Comparative benchmarks (historical v0.2.7 snapshot: 2026/07/23)
+## Comparative benchmarks (isolated v0.2.9 snapshot: 2026/11/09)
 
-The following figures predate the final v0.2.8 writer and are retained only as a
-historical comparison of serialization shapes. They are not v0.2.8 regression
-evidence. They came from the Criterion comparative benchmarks on an ARM-based
-MacBook Pro with Rust 1.97.1; results vary by hardware, toolchain, and workload.
+The following figures come from isolated Criterion benchmark runs (`scripts/bench_isolated.sh`, one group at a time on an Apple M4 Pro with Rust 1.99.0; full methodology, confidence intervals, and byte-size breakdown in [`docs/benchmark/FINDINGS_COMPARATIVE.md`](docs/benchmark/FINDINGS_COMPARATIVE.md)). Results vary by hardware, toolchain, and workload.
 
 ### Simulated Telemetry Streams
 
 Test description (for the info below):
 
-- Data: a simple telemetry event consisting of three logical fields (`u64 device_id`, `u64 timestamp`, `f64 value`; 24 logical bytes). FlatStream stores those bytes inside a FlatBuffer vector, so the serialized payload is larger than 24 bytes.
-- Stream format: `DefaultFramer` adds a 4-byte little-endian length prefix. Variants shown are default read and `xxhash64` checksum. (Earlier runs also measured an unsafe-read deframer variant; the alternate deframers were removed in the v0.2.7 hardening pass — the single safe read path hits the same steady state without `unsafe`.)
-- Execution: in-memory buffers (`Vec<u8>`/`Cursor`), Criterion medians. Small dataset = 100 events; large dataset ≈ 100,000 events (~2.4 MiB of logical field data before FlatBuffer overhead).
+- Data: a simple telemetry event consisting of three logical fields (`u64 device_id`, `u64 timestamp`, `f64 value`; 24 logical bytes).
+- Consumption models and wire sizes:
+  - `borrowed_frame_only` (`flatstream_default`, `flatstream_xxhash64`, `flatstream_crc32`, `flatstream_crc16`): stack-stages the 24 bytes into a FlatBuffer vector (32 B payload, 36–44 B wire frame) and reads each frame back as a borrowed `&[u8]` slice (`black_box(payload)`).
+  - `borrowed_fields_consumed` (`flatstream_default_fields_vector`, `flatstream_slice_table_verified_fields`, `flatstream_table_verified_fields`, `flatstream_crc32_table_verified_fields`): verifies the FlatBuffer root (`Vector<u8>` or generated-schema `TelemetryEventTable` with 48 B table payload / 52–56 B wire frame) and reads all three fields into a `black_box`-verified accumulator.
+  - `owned_fields_consumed` (`bincode`, `bincode_reused_buf`, `serde_json`): serializes and deserializes an owned `TelemetryEvent` struct with a 4-byte length prefix (28 B wire frame for `bincode`; ~62–69 B for `serde_json`) and folds all three fields into the same accumulator.
+- Execution: in-memory buffers (`Vec<u8>`/`Cursor` or `&[u8]`), Criterion medians. Small dataset = 100 events; large dataset = 100,000 events (~2.4 MiB of logical field data).
 
 - Small dataset (100 events):
-  - flatstream_default: 3.0809 µs (~32.5M msgs/s)
-  - flatstream_xxhash64: 3.3141 µs (~30.2M msgs/s)
-  - bincode: 3.1772 µs (~31.5M msgs/s)
-  - serde_json: 14.550 µs (~6.9M msgs/s)
-  - Interpretation: these are different consumption models, not an equal-work speed ranking. Bincode/serde_json deserialize owned structs, while this FlatStream case stops after borrowed frame access without decoding fields. A generated-schema, fields-consumed variant is required before making application-level speed comparisons. Within FlatStream, the configured frame-length limit does not affect read throughput: the check is the same single integer compare on every frame regardless of the limit's value.
+  - `flatstream_default` (`borrowed_frame_only`): 2.9046 µs (~34.4M msgs/s)
+  - `flatstream_xxhash64` (`borrowed_frame_only`): 3.2095 µs (~31.2M msgs/s)
+  - `flatstream_crc32` (`borrowed_frame_only`): 3.6143 µs (~27.7M msgs/s)
+  - `flatstream_default_fields_vector` (`borrowed_fields_consumed`): 3.0039 µs (~33.3M msgs/s)
+  - `flatstream_slice_table_verified_fields` (`borrowed_fields_consumed`, `SliceReader` + table): 4.8474 µs (~20.6M msgs/s)
+  - `flatstream_table_verified_fields` (`borrowed_fields_consumed`, `StreamReader` + table): 5.9205 µs (~16.9M msgs/s)
+  - `bincode` (`owned_fields_consumed`, per-message `Vec`): 3.0700 µs (~32.6M msgs/s)
+  - `bincode_reused_buf` (`owned_fields_consumed`, reused scratch `Vec`): 972.02 ns (~102.9M msgs/s)
+  - `serde_json` (`owned_fields_consumed`): 14.375 µs (~7.0M msgs/s)
 
- - Large dataset (~2.4 MiB):
-  - flatstream_default: 2.8732 ms (~34.8M msgs/s)
-  - flatstream_xxhash64: 3.1146 ms (~32.1M msgs/s)
-  - bincode: 2.8460 ms (~35.1M msgs/s)
-  - serde_json: 13.645 ms (~7.3M msgs/s)
-  - Interpretation: the same unequal-work caveat applies; these medians describe borrowed frame access versus owned deserialization and are not application-level speedups.
+- Large dataset (100,000 events, ~2.4 MiB logical):
+  - `flatstream_default` (`borrowed_frame_only`): 2.6645 ms (~37.5M msgs/s)
+  - `flatstream_xxhash64` (`borrowed_frame_only`): 3.0098 ms (~33.2M msgs/s)
+  - `flatstream_crc32` (`borrowed_frame_only`): 3.3727 ms (~29.7M msgs/s)
+  - `flatstream_default_fields_vector` (`borrowed_fields_consumed`): 2.8508 ms (~35.1M msgs/s)
+  - `flatstream_slice_table_verified_fields` (`borrowed_fields_consumed`, `SliceReader` + table): 4.6698 ms (~21.4M msgs/s)
+  - `flatstream_table_verified_fields` (`borrowed_fields_consumed`, `StreamReader` + table): 5.7748 ms (~17.3M msgs/s)
+  - `bincode` (`owned_fields_consumed`, per-message `Vec`): 2.8273 ms (~35.4M msgs/s)
+  - `bincode_reused_buf` (`owned_fields_consumed`, reused scratch `Vec`): 692.85 µs (~144.3M msgs/s)
+  - `serde_json` (`owned_fields_consumed`): 14.019 ms (~7.1M msgs/s)
+  - Interpretation: on tiny fixed-width scalar structs (`3 × u64`) materialized in full, `bincode` with a reused scratch buffer (`6.9–9.7 ns/msg`) is faster than FlatBuffers table construction + `Verifier` table checks (`46.7–59.2 ns/msg`), because `bincode` copies 24 raw bytes with no vtable or structural verifier pass. Against standard per-message `bincode` (`28.3–30.7 ns/msg`), FlatStream's vector/frame paths (`26.6–30.0 ns/msg`) match or slightly edge `bincode`. Within FlatStream, the configured frame-length limit does not affect read throughput: the check is the same single integer compare on every frame regardless of the limit's value.
 
 Test notes:
 
-- These benches run entirely in memory using `Vec<u8>`/`Cursor`; they do not include filesystem or network effects. Figures are Criterion medians on the stated machine.
+- These benches run entirely in memory using `Vec<u8>`/`Cursor` (or `&[u8]` for `SliceReader`); they do not include filesystem or network effects. Figures are Criterion medians on the stated machine.
 - Throughput is reported as messages per second, computed from medians and the number of messages per iteration. Byte throughput is intentionally omitted due to framing overhead variability.
 - Minor variance across runs is expected (power/thermal state, background load).
 
 Checksum configurations add predictable overhead relative to the default framer in these tests (small/large dataset):
 
-- XXHash64: ~8%
-- CRC32: ~19–20%
-- CRC16: ~150–154%
+- XXHash64: ~10–13%
+- CRC32: ~24–27%
+- CRC16: ~169–194%
 
 Read path:
 
@@ -1395,24 +1404,32 @@ Read path:
 
 Brief test description:
 
-- Data shapes: Minimal numeric (3×u64) and fixed string (16 ASCII bytes)
-- Setup: 100 messages per iteration, in-memory buffers, Criterion medians
-- Comparators: FlatStream borrowed frame access versus bincode/serde_json owned deserialization; all use a 4-byte length prefix, but the consumption work differs. Treat these as workflow medians, not equal-work rankings.
+- Data shapes: Minimal numeric (`3 × u64`, 24 logical bytes) and fixed string (`16` ASCII UTF-8 bytes)
+- Setup: 100 messages per iteration, in-memory buffers, Criterion medians (`docs/benchmark/FINDINGS_COMPARATIVE.md`)
+- Comparators: both workflow (`borrowed_frame_only`) and equal-work (`borrowed_fields_consumed` via generated-schema FlatBuffers tables vs `owned_fields_consumed` via `bincode` / `serde_json`).
 
 - Simple Streams (Numeric)/write_read_cycle_100 (messages/sec, median time):
-  - flatstream_default: ~31.2M (3.2010 µs)
-  - bincode: ~30.7M (3.2540 µs)
-  - serde_json: ~10.2M (9.7996 µs)
+  - `flatstream_default` (`borrowed_frame_only`): ~30.4M (3.2855 µs)
+  - `flatstream_bounded` (`borrowed_frame_only`): ~30.9M (3.2363 µs)
+  - `flatstream_slice_table_verified_fields` (`borrowed_fields_consumed`): ~19.1M (5.2409 µs)
+  - `flatstream_table_verified_fields` (`borrowed_fields_consumed`): ~16.0M (6.2672 µs)
+  - `bincode` (`owned_fields_consumed`): ~30.6M (3.2642 µs)
+  - `bincode_reused_buf` (`owned_fields_consumed`): ~96.8M (1.0329 µs)
+  - `serde_json` (`owned_fields_consumed`): ~10.8M (9.2805 µs)
 
 - Simple Streams (String16)/write_read_cycle_100 (messages/sec, median time):
-  - flatstream_default: ~45.9M (2.1778 µs)
-  - bincode: ~20.0M (5.0011 µs)
-  - serde_json: ~12.9M (7.7608 µs)
+  - `flatstream_default` (`borrowed_frame_only`): ~27.5M (3.6299 µs)
+  - `flatstream_bounded` (`borrowed_frame_only`): ~28.1M (3.5543 µs)
+  - `flatstream_slice_table_verified_fields` (`borrowed_fields_consumed`, zero-copy `&str`): ~20.4M (4.9050 µs)
+  - `flatstream_table_verified_fields` (`borrowed_fields_consumed`, zero-copy `&str`): ~17.9M (5.5998 µs)
+  - `bincode` (`owned_fields_consumed`, allocates `String` per decode): ~18.9M (5.2856 µs)
+  - `bincode_reused_buf` (`owned_fields_consumed`, still allocates `String` per decode): ~36.2M (2.7630 µs)
+  - `serde_json` (`owned_fields_consumed`, allocates `String` per decode): ~12.6M (7.9634 µs)
 
-- Read-only deframer isolation (100 prewritten messages, messages/sec; median time):
-  - Numeric: default ~202M (493.89 ns)
-  - String16: default ~199M (502.50 ns)
-  - Note: attribute changes only with a saved Criterion baseline from the same machine, toolchain, and dependency set; cross-snapshot wall-clock differences are not causal evidence.
+- Read-only deframer and verified-table isolation (100 prewritten messages, messages/sec; median time):
+  - Numeric (`default_deframer` / `bounded_deframer` / `slice_table_verified_fields` / `table_verified_fields`): ~74.7M (1.3385 µs) / ~74.9M (1.3346 µs) / ~42.2M (2.3676 µs) / ~30.5M (3.2817 µs)
+  - String16 (`default_deframer` / `bounded_deframer` / `slice_table_verified_fields` / `table_verified_fields`): ~73.3M (1.3647 µs) / ~72.9M (1.3725 µs) / ~52.2M (1.9157 µs) / ~40.0M (2.5015 µs)
+  - Note: earlier snapshots omitted `black_box(payload)` in the `read_only_100` closure, allowing LLVM to dead-store-eliminate the read-side payload copy into `StreamReader`'s internal buffer; the numbers above include `black_box(payload)` so the full read-path copy is measured.
 
 
 ## Benchmarking and updating performance figures

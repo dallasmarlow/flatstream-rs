@@ -1,45 +1,40 @@
 // benches/comparative_benchmarks.rs
-// Comparative benchmarks between flatstream-rs and alternative serialization approaches
-// ---
-// # Benchmark Purpose: Comparative Analysis
+// Comparative benchmarks between flatstream-rs and alternative serialization approaches (A7).
 //
-// Central question: How does flatstream-rs compare to other common Rust
-// serialization libraries (e.g., bincode and serde_json) in a streaming workload?
+// # Benchmark Purpose: Equal-Work and Workflow Comparative Analysis
 //
-// Methodology:
-// All libraries serialize, frame, write, and deframe the same TelemetryEvent
-// stream in memory. THE CONSUMPTION MODELS DIFFER BY DESIGN, and the numbers
-// must be read with that in mind:
-// - bincode / serde_json deserialize each message back into an owned
-//   `TelemetryEvent` struct (that is those libraries' contract).
-// - flatstream yields each payload as a borrowed `&[u8]` and does NOT decode
-//   fields — zero-copy frame access IS flatstream's contract; field access is
-//   the caller's schema-specific choice via generated FlatBuffers accessors.
-// So this compares "framed zero-copy access" against "framed owned
-// deserialization" — the two workflows an application actually chooses
-// between — NOT an identical end-to-end task. A fields-consumed flatstream
-// variant is planned before any equal-work rankings are published.
+// Central question: How does flatstream-rs compare to `bincode` and `serde_json`
+// across both:
+// 1. **Workflow comparison (`borrowed_frame_only` vs `owned_materialization`):**
+//    FlatStream deframes each message as a borrowed `&[u8]` without decoding
+//    fields, whereas `bincode` and `serde_json` materialize an owned struct.
+// 2. **Equal-work field consumption (`borrowed_fields_consumed` vs `owned_fields_consumed`):**
+//    Every library serializes, frames, deframes, validates/decodes, and reads the
+//    exact same three fields (`device_id: u64`, `timestamp: u64`, `value: f64`),
+//    folding them into a `black_box`ed accumulator so LLVM cannot elide field access.
 //
-// Interpretation:
-// - flatstream_default: Baseline zero-copy frame access with DefaultFramer
-// - flatstream_*checksum*: Adds a checksum; measures integrity cost
-// - bincode: Fast binary format with manual framing + owned deserialization
-// - serde_json: Text format + owned deserialization; slowest but human-readable
+// ## Logical vs. Serialized Payload & Wire Sizes (per `TelemetryEvent` record)
 //
-// Notes:
-// - In-memory buffers are used to isolate CPU/algorithmic cost from I/O latency.
-// - For flatstream, framing/deframing are handled by strategies; for others it's manual.
-// ---
+// | Format / Variant | Logical Payload | Serialized Payload | Default Wire Frame (+4B len) | CRC-32 Wire Frame (+8B hdr) | Consumption Model |
+// |---|---:|---:|---:|---:|---|
+// | `bincode` / `bincode_reused_buf` | 24 B | 24 B | 28 B | — | `owned_fields_consumed` (`TelemetryEvent`) |
+// | `flatstream_default` / `*_xxhash64` / `*_crc32` / `*_crc16` | 24 B | 32 B (vector) | 36 B | 40 B | `borrowed_frame_only` (`&[u8]`) |
+// | `flatstream_default_fields_vector` | 24 B | 32 B (vector) | 36 B | — | `borrowed_fields_consumed` (`Vector<u8>` verified + 3 fields) |
+// | `flatstream_table_verified_fields` / `flatstream_slice_table_verified_fields` | 24 B | 48 B (table + vtable) | 52 B | 56 B | `borrowed_fields_consumed` (`TelemetryEventTable` verified + 3 vtable fields) |
+// | `serde_json` | 24 B | ~58–65 B (UTF-8) | ~62–69 B | — | `owned_fields_consumed` (`TelemetryEvent`) |
+//
+// All FlatStream write paths use stack-staged input bytes (`[u8; 24]`) or direct
+// `FlatBufferBuilder` table slot pushes — never an incidental per-message `Vec`.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    self as flatstream, DefaultDeframer, DefaultFramer, StreamReader, StreamSerialize, StreamWriter,
+    self as flatstream, DefaultDeframer, DefaultFramer, Error, Result, SliceReader,
+    StreamDeserialize, StreamReader, StreamSerialize, StreamWriter,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
 
-// Import checksum types when features are enabled
 #[cfg(any(feature = "xxhash", feature = "crc32", feature = "crc16"))]
 use flatstream::framing::{ChecksumDeframer, ChecksumFramer};
 
@@ -52,207 +47,517 @@ use flatstream::Crc32;
 #[cfg(feature = "crc16")]
 use flatstream::Crc16;
 
-// --- Common Data Structure ---
-// A simple struct that can be used by serde and flatstream.
+// --- Generated-Schema FlatBuffers Table (`TelemetryEventTable`) ---
+//
+// Mirrors `flatc --rust` codegen (see `examples/generated/telemetry_generated.rs`)
+// for:
+//   table TelemetryEventTable {
+//     device_id: uint64;
+//     timestamp: uint64;
+//     value: double;
+//   }
+//   root_type TelemetryEventTable;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[allow(dead_code, unused_imports, clippy::extra_unused_lifetimes)]
+mod generated_schema {
+    use flatbuffers::{
+        EndianScalar, Follow, ForwardsUOffset, InvalidFlatbuffer, Table, VOffsetT, Verifiable,
+        Verifier, WIPOffset,
+    };
+
+    pub enum TelemetryEventTableOffset {}
+
+    #[derive(Copy, Clone, PartialEq)]
+    pub struct TelemetryEventTable<'a> {
+        pub _tab: Table<'a>,
+    }
+
+    impl<'a> Follow<'a> for TelemetryEventTable<'a> {
+        type Inner = TelemetryEventTable<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self {
+                _tab: Table::new(buf, loc),
+            }
+        }
+    }
+
+    impl<'a> TelemetryEventTable<'a> {
+        pub const VT_DEVICE_ID: VOffsetT = 4;
+        pub const VT_TIMESTAMP: VOffsetT = 6;
+        pub const VT_VALUE: VOffsetT = 8;
+
+        #[inline]
+        pub fn create<'bldr, A: flatbuffers::Allocator>(
+            fbb: &mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &TelemetryEventTableArgs,
+        ) -> WIPOffset<TelemetryEventTable<'bldr>> {
+            let start = fbb.start_table();
+            fbb.push_slot::<u64>(Self::VT_DEVICE_ID, args.device_id, 0);
+            fbb.push_slot::<u64>(Self::VT_TIMESTAMP, args.timestamp, 0);
+            fbb.push_slot::<f64>(Self::VT_VALUE, args.value, 0.0);
+            let o = fbb.end_table(start);
+            WIPOffset::new(o.value())
+        }
+
+        #[inline]
+        pub fn device_id(&self) -> u64 {
+            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
+            unsafe { self._tab.get::<u64>(Self::VT_DEVICE_ID, Some(0)).unwrap() }
+        }
+
+        #[inline]
+        pub fn timestamp(&self) -> u64 {
+            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
+            unsafe { self._tab.get::<u64>(Self::VT_TIMESTAMP, Some(0)).unwrap() }
+        }
+
+        #[inline]
+        pub fn value(&self) -> f64 {
+            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
+            unsafe { self._tab.get::<f64>(Self::VT_VALUE, Some(0.0)).unwrap() }
+        }
+    }
+
+    impl Verifiable for TelemetryEventTable<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut Verifier,
+            pos: usize,
+        ) -> std::result::Result<(), InvalidFlatbuffer> {
+            v.visit_table(pos)?
+                .visit_field::<u64>("device_id", Self::VT_DEVICE_ID, false)?
+                .visit_field::<u64>("timestamp", Self::VT_TIMESTAMP, false)?
+                .visit_field::<f64>("value", Self::VT_VALUE, false)?
+                .finish();
+            Ok(())
+        }
+    }
+
+    pub struct TelemetryEventTableArgs {
+        pub device_id: u64,
+        pub timestamp: u64,
+        pub value: f64,
+    }
+}
+
+use generated_schema::{TelemetryEventTable, TelemetryEventTableArgs};
+
+struct TelemetryEventRoot;
+
+impl<'a> StreamDeserialize<'a> for TelemetryEventRoot {
+    type Root = TelemetryEventTable<'a>;
+
+    #[inline]
+    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
+        flatbuffers::root::<TelemetryEventTable<'a>>(payload).map_err(Error::from)
+    }
+}
+
+impl<'a> StreamDeserialize<'a> for TelemetryEventTable<'a> {
+    type Root = TelemetryEventTable<'a>;
+
+    #[inline]
+    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
+        flatbuffers::root::<TelemetryEventTable<'a>>(payload).map_err(Error::from)
+    }
+}
+
+// --- Common Data Structure ---
+
+/// Logical 24-byte telemetry record (`device_id: u64`, `timestamp: u64`, `value: f64`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
 struct TelemetryEvent {
     device_id: u64,
     timestamp: u64,
     value: f64,
 }
 
-// --- flatstream-rs Implementation ---
-// A compact binary representation in a FlatBuffer builder. In production you
-// would use a schema-generated table; here we create a tiny binary record for
-// parity across approaches.
+impl TelemetryEvent {
+    const LOGICAL_BYTES: usize = 24;
 
+    #[inline]
+    fn fold_fields(acc: u64, device_id: u64, timestamp: u64, value: f64) -> u64 {
+        acc.wrapping_add(device_id)
+            .wrapping_add(timestamp)
+            .wrapping_add(value.to_bits())
+    }
+}
+
+/// Stack-staged 24-byte FlatBuffer vector representation (serialized payload: 32 B).
+/// Avoids any incidental per-message heap `Vec` allocation during serialization.
 impl StreamSerialize for TelemetryEvent {
+    #[inline]
     fn serialize<A: flatbuffers::Allocator>(
         &self,
         builder: &mut FlatBufferBuilder<A>,
     ) -> flatstream::Result<()> {
-        // Binary layout: [device_id: u64][timestamp: u64][value: f64]
-        let mut data = Vec::with_capacity(24); // 8 + 8 + 8 bytes
+        let mut data = [0u8; Self::LOGICAL_BYTES];
+        data[..8].copy_from_slice(&self.device_id.to_le_bytes());
+        data[8..16].copy_from_slice(&self.timestamp.to_le_bytes());
+        data[16..24].copy_from_slice(&self.value.to_le_bytes());
 
-        // Add device_id (little-endian)
-        data.extend_from_slice(&self.device_id.to_le_bytes());
-        // Add timestamp (little-endian)
-        data.extend_from_slice(&self.timestamp.to_le_bytes());
-        // Add value (little-endian)
-        data.extend_from_slice(&self.value.to_le_bytes());
-
-        // Store as a FlatBuffer vector payload
         let data_vec = builder.create_vector(&data);
         builder.finish(data_vec, None);
         Ok(())
     }
 }
 
-// --- Benchmark Functions ---
+/// Generated-schema FlatBuffer table wrapper (serialized payload: 48 B when all
+/// three 8-byte fields are non-default; 52 B wire frame with 4-byte header).
+#[derive(Clone, Copy)]
+struct TelemetryTableRecord(TelemetryEvent);
 
-fn benchmark_alternatives_small(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Small Dataset (100 events)");
+impl StreamSerialize for TelemetryTableRecord {
+    #[inline]
+    fn serialize<A: flatbuffers::Allocator>(
+        &self,
+        builder: &mut FlatBufferBuilder<A>,
+    ) -> flatstream::Result<()> {
+        let root = TelemetryEventTable::create(
+            builder,
+            &TelemetryEventTableArgs {
+                device_id: self.0.device_id,
+                timestamp: self.0.timestamp,
+                value: self.0.value,
+            },
+        );
+        builder.finish(root, None);
+        Ok(())
+    }
+}
 
-    // Create test data - 100 telemetry events (small dataset)
-    let events: Vec<TelemetryEvent> = (0..100)
+fn make_events(count: usize) -> Vec<TelemetryEvent> {
+    (0..count as u64)
         .map(|i| TelemetryEvent {
-            device_id: i,
-            timestamp: 1672531200 + i,
-            value: i as f64 * 1.5,
+            // Use non-zero device_id and value on every event so FlatBuffers table
+            // serialization always writes all three slots (36 B table payload).
+            device_id: (i % 1000) + 1,
+            timestamp: 1_672_531_200 + i,
+            value: (i + 1) as f64 * 1.5,
         })
-        .collect();
+        .collect()
+}
 
-    // Benchmark 1: flatstream-rs with default framer (no checksum)
-    // Baseline performance for the recommended zero-copy configuration.
+fn expected_field_checksum(events: &[TelemetryEvent]) -> u64 {
+    events.iter().fold(0u64, |acc, e| {
+        TelemetryEvent::fold_fields(acc, e.device_id, e.timestamp, e.value)
+    })
+}
+
+fn verify_wire_sizes_and_parity(events: &[TelemetryEvent]) {
+    let expected_acc = expected_field_checksum(events);
+
+    // 1. FlatStream vector payload wire size: 32 B payload + 4 B frame header = 36 B/frame
+    let mut vec_buf = Vec::new();
+    {
+        let mut writer = StreamWriter::new(Cursor::new(&mut vec_buf), DefaultFramer);
+        for event in events {
+            writer.write(event).unwrap();
+        }
+    }
+    assert_eq!(vec_buf.len(), events.len() * 36);
+
+    // 2. FlatStream table payload wire size: 48 B payload + 4 B frame header = 52 B/frame
+    let mut table_buf = Vec::new();
+    {
+        let mut writer = StreamWriter::new(Cursor::new(&mut table_buf), DefaultFramer);
+        for event in events {
+            writer.write(&TelemetryTableRecord(*event)).unwrap();
+        }
+    }
+    assert_eq!(table_buf.len(), events.len() * 52);
+
+    let mut table_acc = 0u64;
+    let mut reader = StreamReader::new(Cursor::new(&table_buf), DefaultDeframer::new());
+    reader
+        .process_typed::<TelemetryEventRoot, _>(|root| {
+            table_acc = TelemetryEvent::fold_fields(
+                table_acc,
+                root.device_id(),
+                root.timestamp(),
+                root.value(),
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(table_acc, expected_acc);
+
+    // 3. bincode wire size: 24 B payload + 4 B frame header = 28 B/frame
+    let bincode_one = bincode::serialize(&events[0]).unwrap();
+    assert_eq!(bincode_one.len(), TelemetryEvent::LOGICAL_BYTES);
+}
+
+fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
+    let events = make_events(count);
+    let table_events: Vec<TelemetryTableRecord> =
+        events.iter().copied().map(TelemetryTableRecord).collect();
+    let expected_acc = expected_field_checksum(&events);
+    verify_wire_sizes_and_parity(&events[..events.len().min(10)]);
+
+    let mut group = c.benchmark_group(group_name);
+    group.throughput(Throughput::Elements(count as u64));
+
+    // --- 1. Workflow Baseline: Borrowed Frame Access (`borrowed_frame_only`) ---
+
+    // Logical: 24 B/msg | Serialized payload: 32 B/msg | Wire: 36 B/msg
+    // Consumption model: borrowed_frame_only (`&[u8]` slice handed to processor)
     group.bench_function("flatstream_default", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
             let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
             for event in &events {
                 writer.write(event).unwrap();
             }
             black_box(&buffer);
 
-            // Read phase
             let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
+            let mut seen = 0usize;
             reader
-                .process_all(|_payload| {
-                    count += 1;
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
                     Ok(())
                 })
                 .unwrap();
-            black_box(count);
+            assert_eq!(seen, count);
+            black_box(seen);
         });
     });
 
-    // Benchmark 2: flatstream-rs with XXHash64 checksum
-    // Measures the cost of computing and verifying a high-speed checksum per message.
     #[cfg(feature = "xxhash")]
     group.bench_function("flatstream_xxhash64", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
-            let checksum = XxHash64::new();
-            let framer = ChecksumFramer::new(checksum);
+            let framer = ChecksumFramer::new(XxHash64::new());
             let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
             for event in &events {
                 writer.write(event).unwrap();
             }
             black_box(&buffer);
 
-            // Read phase
-            let checksum = XxHash64::new();
-            let deframer = ChecksumDeframer::new(checksum);
+            let deframer = ChecksumDeframer::new(XxHash64::new());
             let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
+            let mut seen = 0usize;
             reader
-                .process_all(|_payload| {
-                    count += 1;
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
                     Ok(())
                 })
                 .unwrap();
-            black_box(count);
+            assert_eq!(seen, count);
+            black_box(seen);
         });
     });
 
-    // Benchmark 3: flatstream-rs with CRC32 checksum
-    // Measures CRC32 integrity overhead in the same workload.
     #[cfg(feature = "crc32")]
     group.bench_function("flatstream_crc32", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
-            let checksum = Crc32::new();
-            let framer = ChecksumFramer::new(checksum);
+            let framer = ChecksumFramer::new(Crc32::new());
             let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
             for event in &events {
                 writer.write(event).unwrap();
             }
             black_box(&buffer);
 
-            // Read phase
-            let checksum = Crc32::new();
-            let deframer = ChecksumDeframer::new(checksum);
+            let deframer = ChecksumDeframer::new(Crc32::new());
             let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
+            let mut seen = 0usize;
             reader
-                .process_all(|_payload| {
-                    count += 1;
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
                     Ok(())
                 })
                 .unwrap();
-            black_box(count);
+            assert_eq!(seen, count);
+            black_box(seen);
         });
     });
 
-    // Benchmark 4: flatstream-rs with CRC16 checksum
-    // Measures CRC16 integrity overhead (smallest checksum size) in the same workload.
     #[cfg(feature = "crc16")]
     group.bench_function("flatstream_crc16", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
-            let checksum = Crc16::new();
-            let framer = ChecksumFramer::new(checksum);
+            let framer = ChecksumFramer::new(Crc16::new());
             let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
             for event in &events {
                 writer.write(event).unwrap();
             }
             black_box(&buffer);
 
-            // Read phase
-            let checksum = Crc16::new();
-            let deframer = ChecksumDeframer::new(checksum);
+            let deframer = ChecksumDeframer::new(Crc16::new());
             let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
+            let mut seen = 0usize;
             reader
-                .process_all(|_payload| {
-                    count += 1;
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
                     Ok(())
                 })
                 .unwrap();
-            black_box(count);
+            assert_eq!(seen, count);
+            black_box(seen);
         });
     });
 
-    // Benchmark 5: flatstream-rs with builder reuse (simulated arena-like behavior)
-    // Note: FlatBuffers' allocator trait makes true arena allocators challenging.
-    // The default builder reuse already eliminates most allocations in practice.
     #[cfg(feature = "bumpalo")]
     group.bench_function("flatstream_builder_reuse", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-
-            // Create a writer with builder reuse (simulates arena allocation benefits)
             let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-
             for event in &events {
                 writer.write(event).unwrap();
             }
             black_box(&buffer);
 
-            // Read phase
             let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
+            let mut seen = 0usize;
             reader
-                .process_all(|_payload| {
-                    count += 1;
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
                     Ok(())
                 })
                 .unwrap();
-            black_box(count);
+            assert_eq!(seen, count);
+            black_box(seen);
         });
     });
 
-    // Benchmark 6: bincode + manual framing
-    // Provides a high-performance binary baseline using serde-based encoding.
+    // --- 2. Equal-Work Field Consumption (`borrowed_fields_consumed` vs `owned_fields_consumed`) ---
+
+    // Logical: 24 B/msg | Serialized payload: 32 B/msg (vector) | Wire: 36 B/msg
+    // Consumption model: borrowed_fields_consumed (verifies FlatBuffers `Vector<u8>` root and
+    // decodes all 3 fields from the 24-byte vector slice).
+    group.bench_function("flatstream_default_fields_vector", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
+            for event in &events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
+            let mut acc = 0u64;
+            reader
+                .process_all(|payload| {
+                    let vec = flatbuffers::root::<flatbuffers::Vector<'_, u8>>(payload)?;
+                    let bytes = vec.bytes();
+                    let device_id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let timestamp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    let value = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                    acc = TelemetryEvent::fold_fields(acc, device_id, timestamp, value);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
+
+    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table + vtable) | Wire: 52 B/msg
+    // Consumption model: borrowed_fields_consumed (`StreamReader::process_typed` + full FlatBuffers
+    // table `Verifier` + vtable accessors for `device_id`, `timestamp`, `value`).
+    group.bench_function("flatstream_table_verified_fields", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
+            for event in &table_events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
+            let mut acc = 0u64;
+            reader
+                .process_typed::<TelemetryEventRoot, _>(|root| {
+                    acc = TelemetryEvent::fold_fields(
+                        acc,
+                        root.device_id(),
+                        root.timestamp(),
+                        root.value(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
+
+    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table + vtable) | Wire: 52 B/msg
+    // Consumption model: borrowed_fields_consumed (`SliceReader::process_typed` zero-copy slice
+    // deframing + full FlatBuffers table `Verifier` + vtable accessors for all 3 fields).
+    group.bench_function("flatstream_slice_table_verified_fields", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
+            for event in &table_events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = SliceReader::new(&buffer, DefaultDeframer::new());
+            let mut acc = 0u64;
+            reader
+                .process_typed::<TelemetryEventTable<'_>, _>(|root| {
+                    acc = TelemetryEvent::fold_fields(
+                        acc,
+                        root.device_id(),
+                        root.timestamp(),
+                        root.value(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
+
+    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table) | Wire: 56 B/msg (CRC-32)
+    // Consumption model: borrowed_fields_consumed (CRC-32 checksum + `StreamReader::process_typed`
+    // + full FlatBuffers table `Verifier` + vtable accessors for all 3 fields).
+    #[cfg(feature = "crc32")]
+    group.bench_function("flatstream_crc32_table_verified_fields", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let framer = ChecksumFramer::new(Crc32::new());
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
+            for event in &table_events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let deframer = ChecksumDeframer::new(Crc32::new());
+            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
+            let mut acc = 0u64;
+            reader
+                .process_typed::<TelemetryEventRoot, _>(|root| {
+                    acc = TelemetryEvent::fold_fields(
+                        acc,
+                        root.device_id(),
+                        root.timestamp(),
+                        root.value(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
+
+    // Logical: 24 B/msg | Serialized payload: 24 B/msg | Wire: 28 B/msg
+    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`
+    // with per-message `Vec` buffer, consuming all 3 fields).
     group.bench_function("bincode", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
             for event in &events {
                 let encoded = bincode::serialize(event).unwrap();
                 let len = encoded.len() as u32;
@@ -261,27 +566,69 @@ fn benchmark_alternatives_small(c: &mut Criterion) {
             }
             black_box(&buffer);
 
-            // Read phase
             let mut reader = Cursor::new(&buffer);
             let mut len_bytes = [0u8; 4];
-            let mut count = 0;
+            let mut acc = 0u64;
             while reader.read_exact(&mut len_bytes).is_ok() {
                 let len = u32::from_le_bytes(len_bytes) as usize;
                 let mut message_buf = vec![0u8; len];
                 reader.read_exact(&mut message_buf).unwrap();
-                let _decoded: TelemetryEvent = bincode::deserialize(&message_buf).unwrap();
-                count += 1;
+                let decoded: TelemetryEvent = bincode::deserialize(&message_buf).unwrap();
+                acc = TelemetryEvent::fold_fields(
+                    acc,
+                    decoded.device_id,
+                    decoded.timestamp,
+                    decoded.value,
+                );
             }
-            black_box(count);
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
         });
     });
 
-    // Benchmark 7: JSON + manual framing
-    // Human-readable format; included to illustrate overhead of text encoding/decoding.
+    // Logical: 24 B/msg | Serialized payload: 24 B/msg | Wire: 28 B/msg
+    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize`
+    // reusing a single scratch `Vec<u8>` on both write and read so `bincode` pays zero
+    // per-message heap allocations, consuming all 3 fields).
+    group.bench_function("bincode_reused_buf", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut scratch = Vec::with_capacity(TelemetryEvent::LOGICAL_BYTES);
+            for event in &events {
+                scratch.clear();
+                bincode::serialize_into(&mut scratch, event).unwrap();
+                let len = scratch.len() as u32;
+                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer.write_all(&scratch).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = Cursor::new(&buffer);
+            let mut len_bytes = [0u8; 4];
+            let mut acc = 0u64;
+            while reader.read_exact(&mut len_bytes).is_ok() {
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                scratch.resize(len, 0);
+                reader.read_exact(&mut scratch[..len]).unwrap();
+                let decoded: TelemetryEvent = bincode::deserialize(&scratch[..len]).unwrap();
+                acc = TelemetryEvent::fold_fields(
+                    acc,
+                    decoded.device_id,
+                    decoded.timestamp,
+                    decoded.value,
+                );
+            }
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
+
+    // Logical: 24 B/msg | Serialized payload: ~58–65 B/msg (JSON) | Wire: ~62–69 B/msg
+    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`,
+    // consuming all 3 fields).
     group.bench_function("serde_json", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
-            // Write phase
             for event in &events {
                 let encoded = serde_json::to_vec(event).unwrap();
                 let len = encoded.len() as u32;
@@ -290,237 +637,36 @@ fn benchmark_alternatives_small(c: &mut Criterion) {
             }
             black_box(&buffer);
 
-            // Read phase
             let mut reader = Cursor::new(&buffer);
             let mut len_bytes = [0u8; 4];
-            let mut count = 0;
+            let mut acc = 0u64;
             while reader.read_exact(&mut len_bytes).is_ok() {
                 let len = u32::from_le_bytes(len_bytes) as usize;
                 let mut message_buf = vec![0u8; len];
                 reader.read_exact(&mut message_buf).unwrap();
-                let _decoded: TelemetryEvent = serde_json::from_slice(&message_buf).unwrap();
-                count += 1;
+                let decoded: TelemetryEvent = serde_json::from_slice(&message_buf).unwrap();
+                acc = TelemetryEvent::fold_fields(
+                    acc,
+                    decoded.device_id,
+                    decoded.timestamp,
+                    decoded.value,
+                );
             }
-            black_box(count);
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
         });
     });
 
     group.finish();
+}
+
+fn benchmark_alternatives_small(c: &mut Criterion) {
+    run_comparative_group(c, "Small Dataset (100 events)", 100);
 }
 
 fn benchmark_alternatives_large(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Large Dataset (~2.4 MiB)");
-
-    // Create test data - approximately a few MiB of telemetry events
-    // Larger dataset to detect scaling effects and amortization differences.
-    let events: Vec<TelemetryEvent> = (0..100_000)
-        .map(|i| TelemetryEvent {
-            device_id: i % 1000, // Reuse device IDs to reduce memory
-            timestamp: 1672531200 + i,
-            value: i as f64 * 1.5,
-        })
-        .collect();
-
-    // Benchmark 1: flatstream-rs with default framer (no checksum)
-    // Same methodology as the small dataset, but with significantly more events.
-    group.bench_function("flatstream_default", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
-            reader
-                .process_all(|_payload| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    // Benchmark 2: flatstream-rs with XXHash64 checksum
-    // Integrity overhead at larger scale.
-    #[cfg(feature = "xxhash")]
-    group.bench_function("flatstream_xxhash64", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            let checksum = XxHash64::new();
-            let framer = ChecksumFramer::new(checksum);
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let checksum = XxHash64::new();
-            let deframer = ChecksumDeframer::new(checksum);
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
-            reader
-                .process_all(|_payload| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    // Benchmark 3: flatstream-rs with CRC32 checksum
-    #[cfg(feature = "crc32")]
-    group.bench_function("flatstream_crc32", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            let checksum = Crc32::new();
-            let framer = ChecksumFramer::new(checksum);
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let checksum = Crc32::new();
-            let deframer = ChecksumDeframer::new(checksum);
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
-            reader
-                .process_all(|_payload| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    // Benchmark 4: flatstream-rs with CRC16 checksum
-    #[cfg(feature = "crc16")]
-    group.bench_function("flatstream_crc16", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            let checksum = Crc16::new();
-            let framer = ChecksumFramer::new(checksum);
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let checksum = Crc16::new();
-            let deframer = ChecksumDeframer::new(checksum);
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut count = 0;
-            reader
-                .process_all(|_payload| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    // Benchmark 5: flatstream-rs with builder reuse (simulated arena-like behavior)
-    #[cfg(feature = "bumpalo")]
-    group.bench_function("flatstream_builder_reuse", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-
-            // Create a writer with builder reuse (simulates arena allocation benefits)
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
-            reader
-                .process_all(|_payload| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    // Benchmark 6: bincode + manual framing
-    group.bench_function("bincode", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            for event in &events {
-                let encoded = bincode::serialize(event).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut count = 0;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut message_buf = vec![0u8; len];
-                reader.read_exact(&mut message_buf).unwrap();
-                let _decoded: TelemetryEvent = bincode::deserialize(&message_buf).unwrap();
-                count += 1;
-            }
-            black_box(count);
-        });
-    });
-
-    // Benchmark 7: JSON + manual framing
-    group.bench_function("serde_json", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            // Write phase
-            for event in &events {
-                let encoded = serde_json::to_vec(event).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            black_box(&buffer);
-
-            // Read phase
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut count = 0;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut message_buf = vec![0u8; len];
-                reader.read_exact(&mut message_buf).unwrap();
-                let _decoded: TelemetryEvent = serde_json::from_slice(&message_buf).unwrap();
-                count += 1;
-            }
-            black_box(count);
-        });
-    });
-
-    group.finish();
+    run_comparative_group(c, "Large Dataset (~2.4 MiB)", 100_000);
 }
-
-// --- Boilerplate to run the benchmarks ---
 
 criterion_group!(
     benches,
