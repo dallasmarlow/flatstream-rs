@@ -663,7 +663,10 @@ impl<D: Deframer, V: Validator> Deframer for ValidatingDeframer<D, V> {
     ) -> Result<Option<usize>> {
         match self.inner.read_and_deframe(reader, buffer)? {
             Some(n) => {
-                self.validator.validate(&buffer[..n])?;
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                self.validator.validate(payload)?;
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -679,7 +682,10 @@ impl<D: Deframer, V: Validator> Deframer for ValidatingDeframer<D, V> {
     ) -> Result<Option<usize>> {
         match self.inner.read_after_length(reader, buffer, payload_len)? {
             Some(n) => {
-                self.validator.validate(&buffer[..n])?;
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                self.validator.validate(payload)?;
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -692,7 +698,11 @@ impl<D: SliceDeframer, V: Validator> SliceDeframer for ValidatingDeframer<D, V> 
     fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
         match self.inner.deframe_slice(src, pos)? {
             Some(range) => {
-                let payload = src.get(range.clone()).ok_or_else(Error::unexpected_eof)?;
+                let payload = src.get(range.clone()).ok_or_else(|| {
+                    Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    )
+                })?;
                 self.validator.validate(payload)?;
                 Ok(Some(range))
             }
@@ -757,7 +767,10 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
     ) -> Result<Option<usize>> {
         match self.inner.read_and_deframe(reader, buffer)? {
             Some(n) => {
-                (self.callback)(&buffer[..n]);
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                (self.callback)(payload);
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -772,7 +785,10 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
     ) -> Result<Option<usize>> {
         match self.inner.read_after_length(reader, buffer, payload_len)? {
             Some(n) => {
-                (self.callback)(&buffer[..n]);
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                (self.callback)(payload);
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -785,7 +801,11 @@ impl<D: SliceDeframer, C: Fn(&[u8])> SliceDeframer for ObserverDeframer<D, C> {
     fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
         match self.inner.deframe_slice(src, pos)? {
             Some(range) => {
-                let payload = src.get(range.clone()).ok_or_else(Error::unexpected_eof)?;
+                let payload = src.get(range.clone()).ok_or_else(|| {
+                    Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    )
+                })?;
                 (self.callback)(payload);
                 Ok(Some(range))
             }

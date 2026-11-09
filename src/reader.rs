@@ -73,14 +73,12 @@ impl<R> CountingReader<R> {
 impl<R: Read> Read for CountingReader<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Allow up to `remaining + 1` bytes so a read at `count == u64::MAX`
+        // can observe clean EOF (`Ok(0)`) while any non-empty read beyond
+        // `u64::MAX` triggers `record_consumed`'s overflow path and sets
+        // `position_overflowed`.
         let remaining = usize::try_from(u64::MAX - self.count).unwrap_or(usize::MAX);
-        if !buf.is_empty() && remaining == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stream position exceeds u64",
-            ));
-        }
-        let allowed = buf.len().min(remaining);
+        let allowed = buf.len().min(remaining.saturating_add(1));
         let n = self.inner.read(&mut buf[..allowed])?;
         self.record_consumed(n)?;
         Ok(n)
@@ -863,9 +861,20 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
         }
         let start_pos = self.pos;
         let frame_start = self.bytes_consumed();
-        match self.deframer.deframe_slice(self.src, &mut self.pos) {
+        // Match `CountingReader` at the `u64::MAX` boundary: expose at most one
+        // byte past `u64::MAX - start_offset` so any read that crosses `u64::MAX`
+        // aborts with `InvalidData` ("stream position exceeds u64") before
+        // running payload validators or observer callbacks.
+        let max_pos = usize::try_from(u64::MAX - self.start_offset).unwrap_or(usize::MAX);
+        let capped_len = self.src.len().min(max_pos.saturating_add(1));
+        let capped_src = &self.src[..capped_len];
+        match self.deframer.deframe_slice(capped_src, &mut self.pos) {
             Ok(Some(range)) => {
-                if self.pos <= start_pos || self.pos > self.src.len() {
+                if self.pos <= start_pos || self.pos > capped_len {
+                    self.pos = self.pos.clamp(start_pos, self.src.len());
+                    if self.start_offset.checked_add(self.pos as u64).is_none() {
+                        self.position_overflowed = true;
+                    }
                     self.poisoned = true;
                     return Err(Error::invalid_frame(
                         "deframer returned an invalid slice position",
@@ -879,6 +888,12 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
                         "stream position exceeds u64",
                     )));
                 };
+                if range.start < start_pos || range.end > self.pos {
+                    self.poisoned = true;
+                    return Err(Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    ));
+                }
                 let Some(payload) = self.src.get(range) else {
                     self.poisoned = true;
                     return Err(Error::invalid_frame(
@@ -895,17 +910,32 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
             }
             Ok(None) => {
                 if self.pos != start_pos {
+                    self.pos = self.pos.clamp(start_pos, self.src.len());
+                    if self.start_offset.checked_add(self.pos as u64).is_none() {
+                        self.position_overflowed = true;
+                        self.poisoned = true;
+                        return Err(Error::from(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stream position exceeds u64",
+                        )));
+                    }
                     self.poisoned = true;
                     return Err(Error::unexpected_eof());
                 }
                 Ok(None)
             }
             Err(error) => {
-                self.pos = self.pos.min(self.src.len());
+                let raw_pos = self.pos;
+                self.pos = self.pos.clamp(start_pos, self.src.len());
                 if self.start_offset.checked_add(self.pos as u64).is_none() {
                     self.position_overflowed = true;
+                    self.poisoned = true;
+                    return Err(Error::from(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream position exceeds u64",
+                    )));
                 }
-                if self.pos != start_pos || self.position_overflowed {
+                if raw_pos != start_pos || self.position_overflowed {
                     self.poisoned = true;
                 }
                 Err(error)
@@ -1430,6 +1460,9 @@ mod tests {
     fn slice_reader_guards_against_custom_deframer_contract_violations_and_overflow() {
         use std::ops::Range;
 
+        let (wire, _) = write_stream(DefaultFramer, &["frame", "second"]);
+
+        // 1. Out-of-bounds range beyond src.len()
         struct OutOfBoundsDeframer;
         impl SliceDeframer for OutOfBoundsDeframer {
             fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
@@ -1437,8 +1470,6 @@ mod tests {
                 Ok(Some(0..src.len() + 1))
             }
         }
-
-        let (wire, _) = write_stream(DefaultFramer, &["frame"]);
         let mut reader = SliceReader::new(&wire, OutOfBoundsDeframer);
         assert!(matches!(
             reader.read_message().unwrap_err().kind(),
@@ -1446,13 +1477,304 @@ mod tests {
         ));
         assert!(reader.is_poisoned());
 
-        // Stream offset overflow past u64::MAX must poison and report u64::MAX.
-        let mut overflow_reader = SliceReader::new(&wire, DefaultDeframer::new())
-            .with_start_offset(u64::MAX - 2)
+        // Out-of-bounds range wrapped in ValidatingDeframer and ObserverDeframer must also return InvalidFrame.
+        let mut val_reader = SliceReader::new(
+            &wire,
+            crate::framing::ValidatingDeframer::new(
+                OutOfBoundsDeframer,
+                crate::validation::NoValidator,
+            ),
+        );
+        assert!(matches!(
+            val_reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        let mut obs_reader = SliceReader::new(
+            &wire,
+            crate::framing::ObserverDeframer::new(OutOfBoundsDeframer, |_p| {}),
+        );
+        assert!(matches!(
+            obs_reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+
+        // Out-of-bounds payload length in Deframer wrapped in ValidatingDeframer / ObserverDeframer
+        struct OutOfBoundsReadDeframer;
+        impl Deframer for OutOfBoundsReadDeframer {
+            fn read_and_deframe<R: Read>(
+                &self,
+                _reader: &mut R,
+                buffer: &mut Vec<u8>,
+            ) -> Result<Option<usize>> {
+                buffer.clear();
+                buffer.extend_from_slice(b"abc");
+                Ok(Some(10))
+            }
+            fn read_after_length<R: Read>(
+                &self,
+                _reader: &mut R,
+                buffer: &mut Vec<u8>,
+                _payload_len: usize,
+            ) -> Result<Option<usize>> {
+                buffer.clear();
+                buffer.extend_from_slice(b"abc");
+                Ok(Some(10))
+            }
+        }
+        let mut read_val = StreamReader::new(
+            std::io::Cursor::new(&wire),
+            crate::framing::ValidatingDeframer::new(
+                OutOfBoundsReadDeframer,
+                crate::validation::NoValidator,
+            ),
+        );
+        assert!(matches!(
+            read_val.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        let mut read_obs = StreamReader::new(
+            std::io::Cursor::new(&wire),
+            crate::framing::ObserverDeframer::new(OutOfBoundsReadDeframer, |_p| {}),
+        );
+        assert!(matches!(
+            read_obs.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+
+        // 2. Ok(Some) without advancing pos (*pos == start_pos)
+        struct ZeroAdvanceDeframer;
+        impl SliceDeframer for ZeroAdvanceDeframer {
+            fn deframe_slice(&self, _src: &[u8], _pos: &mut usize) -> Result<Option<Range<usize>>> {
+                Ok(Some(0..0))
+            }
+        }
+        let mut reader = SliceReader::new(&wire, ZeroAdvanceDeframer);
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        assert!(reader.is_poisoned());
+        assert_eq!(reader.bytes_consumed(), 0);
+
+        // 3. Ok(Some) moving pos backward (*pos < start_pos)
+        struct BackwardPosDeframer;
+        impl SliceDeframer for BackwardPosDeframer {
+            fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                if *pos == 0 {
+                    DefaultDeframer::new().deframe_slice(src, pos)
+                } else {
+                    *pos = 0;
+                    Ok(Some(0..1))
+                }
+            }
+        }
+        let mut reader = SliceReader::new(&wire, BackwardPosDeframer);
+        let first_receipt = reader.read_message_with_receipt().unwrap().unwrap().receipt;
+        let consumed_after_first = first_receipt.end();
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        assert!(reader.is_poisoned());
+        assert_eq!(
+            reader.bytes_consumed(),
+            consumed_after_first,
+            "backward pos violation must clamp bytes_consumed to start_pos"
+        );
+
+        // 4. Ok(Some) moving pos beyond src.len()
+        struct PastEndPosDeframer;
+        impl SliceDeframer for PastEndPosDeframer {
+            fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                *pos = src.len() + 5;
+                Ok(Some(0..1))
+            }
+        }
+        let mut reader = SliceReader::new(&wire, PastEndPosDeframer);
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        assert!(reader.is_poisoned());
+        assert_eq!(reader.bytes_consumed(), wire.len() as u64);
+
+        // 5. Ok(Some) with range outside start_pos..*pos
+        struct RangeOutsideFrameDeframer;
+        impl SliceDeframer for RangeOutsideFrameDeframer {
+            fn deframe_slice(&self, _src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                *pos += 4;
+                Ok(Some(0..5))
+            }
+        }
+        let mut reader = SliceReader::new(&wire, RangeOutsideFrameDeframer);
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+        assert!(reader.is_poisoned());
+
+        // 6. Ok(None) while advancing pos returns UnexpectedEof (matching StreamReader)
+        struct EofAdvancesPosDeframer;
+        impl SliceDeframer for EofAdvancesPosDeframer {
+            fn deframe_slice(&self, _src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                *pos += 2;
+                Ok(None)
+            }
+        }
+        let mut reader = SliceReader::new(&wire, EofAdvancesPosDeframer);
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::UnexpectedEof
+        ));
+        assert!(reader.is_poisoned());
+        assert_eq!(reader.bytes_consumed(), 2);
+
+        // 7. Err moving pos backward
+        struct ErrBackwardPosDeframer;
+        impl SliceDeframer for ErrBackwardPosDeframer {
+            fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+                if *pos == 0 {
+                    DefaultDeframer::new().deframe_slice(src, pos)
+                } else {
+                    *pos = 0;
+                    Err(crate::error::Error::unexpected_eof())
+                }
+            }
+        }
+        let mut reader = SliceReader::new(&wire, ErrBackwardPosDeframer);
+        assert!(reader.read_message().unwrap().is_some());
+        assert!(matches!(
+            reader.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::UnexpectedEof
+        ));
+        assert!(reader.is_poisoned());
+        assert_eq!(reader.bytes_consumed(), consumed_after_first);
+    }
+
+    #[test]
+    fn u64_max_boundary_parity_between_stream_reader_and_slice_reader() {
+        use std::cell::Cell;
+
+        let (wire, expected) = write_stream(DefaultFramer, &["alpha"]);
+        let frame_len = wire.len() as u64;
+
+        // 1. Frame ending exactly at u64::MAX followed by clean EOF Ok(None)
+        let exact_end_start = u64::MAX - frame_len;
+        let mut stream_reader =
+            StreamReader::new(std::io::Cursor::new(&wire), DefaultDeframer::new())
+                .with_start_offset(exact_end_start)
+                .unwrap();
+        let mut slice_reader = SliceReader::new(&wire, DefaultDeframer::new())
+            .with_start_offset(exact_end_start)
             .unwrap();
-        let err = overflow_reader.read_message().unwrap_err();
-        assert!(matches!(err.kind(), crate::error::ErrorKind::Io(_)));
-        assert!(overflow_reader.is_poisoned());
-        assert_eq!(overflow_reader.bytes_consumed(), u64::MAX);
+
+        let s_frame = stream_reader.read_message_with_receipt().unwrap().unwrap();
+        let b_frame = slice_reader.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(s_frame.payload, &expected[0][..]);
+        assert_eq!(b_frame.payload, &expected[0][..]);
+        assert_eq!(s_frame.receipt, b_frame.receipt);
+        assert_eq!(s_frame.receipt.end(), u64::MAX);
+        assert_eq!(stream_reader.bytes_consumed(), u64::MAX);
+        assert_eq!(slice_reader.bytes_consumed(), u64::MAX);
+
+        assert!(stream_reader.read_message().unwrap().is_none());
+        assert!(slice_reader.read_message().unwrap().is_none());
+        assert!(!stream_reader.is_poisoned());
+        assert!(!slice_reader.is_poisoned());
+
+        // 2. Clean EOF on empty input at start_offset == u64::MAX
+        let mut empty_stream =
+            StreamReader::new(std::io::Cursor::new(&[][..]), DefaultDeframer::new())
+                .with_start_offset(u64::MAX)
+                .unwrap();
+        let mut empty_slice = SliceReader::new(&[][..], DefaultDeframer::new())
+            .with_start_offset(u64::MAX)
+            .unwrap();
+        assert!(empty_stream.read_message().unwrap().is_none());
+        assert!(empty_slice.read_message().unwrap().is_none());
+        assert!(!empty_stream.is_poisoned());
+        assert!(!empty_slice.is_poisoned());
+
+        // 3. Non-empty input at start_offset == u64::MAX must fail with Io(InvalidData) and poison both
+        let mut max_stream = StreamReader::new(std::io::Cursor::new(&wire), DefaultDeframer::new())
+            .with_start_offset(u64::MAX)
+            .unwrap();
+        let mut max_slice = SliceReader::new(&wire, DefaultDeframer::new())
+            .with_start_offset(u64::MAX)
+            .unwrap();
+        assert!(matches!(
+            max_stream.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::Io(_)
+        ));
+        assert!(matches!(
+            max_slice.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::Io(_)
+        ));
+        assert!(max_stream.is_poisoned());
+        assert!(max_slice.is_poisoned());
+        assert_eq!(max_stream.bytes_consumed(), u64::MAX);
+        assert_eq!(max_slice.bytes_consumed(), u64::MAX);
+
+        // 4. Frame crossing u64::MAX must fail with Io(InvalidData) and must NOT invoke ObserverDeframer
+        let stream_observed = Cell::new(false);
+        let slice_observed = Cell::new(false);
+        let mut cross_stream = StreamReader::new(
+            std::io::Cursor::new(&wire),
+            crate::framing::ObserverDeframer::new(DefaultDeframer::new(), |_p| {
+                stream_observed.set(true);
+            }),
+        )
+        .with_start_offset(u64::MAX - 2)
+        .unwrap();
+        let mut cross_slice = SliceReader::new(
+            &wire,
+            crate::framing::ObserverDeframer::new(DefaultDeframer::new(), |_p| {
+                slice_observed.set(true);
+            }),
+        )
+        .with_start_offset(u64::MAX - 2)
+        .unwrap();
+
+        assert!(matches!(
+            cross_stream.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::Io(_)
+        ));
+        assert!(matches!(
+            cross_slice.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::Io(_)
+        ));
+        assert!(
+            !stream_observed.get(),
+            "observer must not fire on u64 overflow"
+        );
+        assert!(
+            !slice_observed.get(),
+            "observer must not fire on u64 overflow"
+        );
+        assert!(cross_stream.is_poisoned());
+        assert!(cross_slice.is_poisoned());
+        assert_eq!(cross_stream.bytes_consumed(), u64::MAX);
+        assert_eq!(cross_slice.bytes_consumed(), u64::MAX);
+
+        // 5. Torn frame ending at u64::MAX (3-byte partial header at u64::MAX - 3) returns UnexpectedEof
+        let torn = &wire[..3];
+        let mut torn_stream = StreamReader::new(std::io::Cursor::new(torn), DefaultDeframer::new())
+            .with_start_offset(u64::MAX - 3)
+            .unwrap();
+        let mut torn_slice = SliceReader::new(torn, DefaultDeframer::new())
+            .with_start_offset(u64::MAX - 3)
+            .unwrap();
+        assert!(matches!(
+            torn_stream.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            torn_slice.read_message().unwrap_err().kind(),
+            crate::error::ErrorKind::UnexpectedEof
+        ));
+        assert!(torn_stream.is_poisoned());
+        assert!(torn_slice.is_poisoned());
+        assert_eq!(torn_stream.bytes_consumed(), u64::MAX);
+        assert_eq!(torn_slice.bytes_consumed(), u64::MAX);
     }
 }
