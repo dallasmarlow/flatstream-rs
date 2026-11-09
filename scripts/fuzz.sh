@@ -18,28 +18,40 @@
 # bind-mounted repo, so coverage still compounds across runs.
 #
 # Usage: scripts/fuzz.sh [seconds-per-target]      (default 300)
-# Corpus accumulates in fuzz/corpus/ across runs — keep it; coverage compounds.
+# Corpus is automatically seeded from `tests/corpus/*.hex`, `tests/corpus/**/*.bin`,
+# and telemetry/table/manifest seeds via `SEED_FUZZ_CORPUS=1` before fuzzing,
+# and accumulates in `fuzz/corpus/` (gitignored) across runs — keep it; coverage
+# compounds. Uses `fuzz/dictionary.dict` to steer length prefixes, known
+# checksums, and FlatBuffers root/vtable patterns.
 # A crash drops a reproducer under fuzz/artifacts/<target>/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SECONDS_PER_TARGET="${1:-300}"
+DICT_PATH="fuzz/dictionary.dict"
+
+if command -v cargo >/dev/null 2>&1; then
+    SEED_FUZZ_CORPUS=1 cargo test --locked --features all_checksums --test generate_corpus -- seed_fuzz_corpus
+fi
 
 if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q nightly; then
     cargo +nightly fuzz run deframe_fuzzer -- \
-        -max_total_time="$SECONDS_PER_TARGET" -timeout=10
+        -dict="$DICT_PATH" -max_total_time="$SECONDS_PER_TARGET" -timeout=10
     cargo +nightly fuzz run deframe_checksum_fuzzer -- \
-        -max_total_time="$SECONDS_PER_TARGET" -timeout=10
+        -dict="$DICT_PATH" -max_total_time="$SECONDS_PER_TARGET" -timeout=10
 else
     echo "no rustup nightly on this machine — running inside the nightly Linux container"
     docker run --rm \
         -v "$PWD":/work -v flatstream-fuzz-target:/work/fuzz/target \
         -w /work rustlang/rust:nightly bash -c "
         set -euo pipefail
+        if [ ! -d fuzz/corpus/deframe_fuzzer ] || [ ! -d fuzz/corpus/deframe_checksum_fuzzer ]; then
+            SEED_FUZZ_CORPUS=1 cargo test --locked --features all_checksums --test generate_corpus -- seed_fuzz_corpus
+        fi
         cargo install -q --locked cargo-fuzz
         cargo fuzz run deframe_fuzzer -- \
-            -max_total_time=$SECONDS_PER_TARGET -timeout=10
+            -dict=$DICT_PATH -max_total_time=$SECONDS_PER_TARGET -timeout=10
         cargo fuzz run deframe_checksum_fuzzer -- \
-            -max_total_time=$SECONDS_PER_TARGET -timeout=10
+            -dict=$DICT_PATH -max_total_time=$SECONDS_PER_TARGET -timeout=10
     "
 fi

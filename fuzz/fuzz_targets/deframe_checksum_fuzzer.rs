@@ -1,8 +1,8 @@
 #![no_main]
 use flatstream::checksum::Checksum;
 use flatstream::{
-    ChecksumDeframer, ChecksumFramer, Crc16, Crc32, ErrorKind, Framer, SliceReader, StreamReader,
-    XxHash64,
+    ChecksumDeframer, ChecksumFramer, Crc16, Crc32, Deframer, DeframerExt, ErrorKind, Framer,
+    SliceDeframer, SliceReader, StreamReader, TableRootValidator, XxHash64,
 };
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
@@ -54,12 +54,7 @@ fn same_error_kind(a: &ErrorKind, b: &ErrorKind) -> bool {
     }
 }
 
-fn exercise_checksum<C: Checksum + Copy>(data: &[u8], checksum: C) {
-    // Arbitrary bytes must never panic, any yielded payload must respect the
-    // configured allocation bound, and StreamReader and SliceReader must exhibit
-    // byte-for-byte parity on frames, receipts, error kinds, bytes_consumed(),
-    // and fail-stop poisoning.
-    let deframer = ChecksumDeframer::new(checksum).with_max_frame_len(MAX_FRAME_LEN);
+fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: D) {
     let mut stream_reader = StreamReader::new(Cursor::new(data), deframer);
     let mut slice_reader = SliceReader::new(data, deframer);
 
@@ -113,6 +108,18 @@ fn exercise_checksum<C: Checksum + Copy>(data: &[u8], checksum: C) {
             (s, b) => panic!("parity mismatch: {:?} vs {:?}", s, b),
         }
     }
+}
+
+fn exercise_checksum<C: Checksum + Copy>(data: &[u8], checksum: C) {
+    // Arbitrary bytes must never panic, any yielded payload must respect the
+    // configured allocation bound, and StreamReader and SliceReader must exhibit
+    // byte-for-byte parity on frames, receipts, error kinds, bytes_consumed(),
+    // and fail-stop poisoning.
+    let deframer = ChecksumDeframer::new(checksum).with_max_frame_len(MAX_FRAME_LEN);
+    assert_parity(data, deframer);
+
+    let validating = deframer.with_validator(TableRootValidator::new());
+    assert_parity(data, validating);
 
     // Any payload framed with the matching algorithm must read back identically
     // on both StreamReader and SliceReader.

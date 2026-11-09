@@ -119,4 +119,11 @@ fuzz_target!(|data: &[u8]| {
 
     let validating = deframer.with_validator(TableRootValidator::new());
     assert_parity(data, validating);
+
+    if let Ok(manifest) = flatstream::Manifest::decode(data) {
+        assert!(manifest.validate().is_ok());
+        let reencoded = manifest.encode().unwrap();
+        let redecoded = flatstream::Manifest::decode(&reencoded).unwrap();
+        assert_eq!(manifest, redecoded);
+    }
 });

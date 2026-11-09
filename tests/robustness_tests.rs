@@ -434,3 +434,206 @@ fn corrupted_checksum_region_returns_mismatch() {
     assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
     assert_eq!(slice_reader.is_poisoned(), reader.is_poisoned());
 }
+
+#[test]
+fn fuzz_dictionary_length_prefix_boundaries_and_table_root_edges() {
+    // Purpose: Deterministic regression test for the boundary length prefixes and
+    // FlatBuffers root/vtable edge patterns in `fuzz/dictionary.dict`. Verifies
+    // byte-for-byte parity between `StreamReader` and `SliceReader` under both
+    // plain and `TableRootValidator`-composed deframers.
+    const LIMIT: usize = 1024;
+
+    // Minimal valid 12-byte empty FlatBuffers table:
+    // root offset = 8 (at 0..4), vtable = [4, 4] (at 4..8), soffset = 4 (at 8..12).
+    let valid_empty_table: [u8; 12] = [
+        0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
+    ];
+    // Out-of-bounds root offset = 12 in a 12-byte buffer (attempts to read [12..16)).
+    let oob_root_table: [u8; 12] = [
+        0x0c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
+    ];
+    // Unaligned root offset = 5 (fails TableRootValidator before vtable lookup).
+    let unaligned_root: [u8; 8] = [0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    // Zero soffset at root = 4 (fails TableRootValidator vtable offset check).
+    let zero_soffset: [u8; 8] = [0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    // Root offset = 4, soffset = -4 (points to vtable at offset 8), but payload is only 8 bytes.
+    let oob_vtable: [u8; 8] = [0x04, 0x00, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff];
+
+    let mut cases: Vec<Vec<u8>> = vec![
+        // Empty stream
+        Vec::new(),
+        // Dictionary boundary length prefixes with empty/short trailing bytes
+        0u32.to_le_bytes().to_vec(),
+        1u32.to_le_bytes().to_vec(),
+        4u32.to_le_bytes().to_vec(),
+        8u32.to_le_bytes().to_vec(),
+        12u32.to_le_bytes().to_vec(),
+        28u32.to_le_bytes().to_vec(),
+        64u32.to_le_bytes().to_vec(),
+        (LIMIT as u32).to_le_bytes().to_vec(),
+        ((LIMIT + 1) as u32).to_le_bytes().to_vec(),
+        (DEFAULT_MAX_FRAME_LEN as u32).to_le_bytes().to_vec(),
+        ((DEFAULT_MAX_FRAME_LEN as u32) + 1).to_le_bytes().to_vec(),
+        u32::MAX.to_le_bytes().to_vec(),
+    ];
+
+    // Framed single-frame and multi-frame streams combining valid and invalid tables.
+    for payload in [
+        &[][..],
+        &[0x00][..],
+        &[0x04, 0x00, 0x00, 0x00][..],
+        &valid_empty_table[..],
+        &oob_root_table[..],
+        &unaligned_root[..],
+        &zero_soffset[..],
+        &oob_vtable[..],
+    ] {
+        let mut framed = Vec::new();
+        DefaultFramer.frame_and_write(&mut framed, payload).unwrap();
+        cases.push(framed);
+    }
+
+    // Multi-frame: valid empty table followed by unaligned root, then valid empty table.
+    let mut multi_validation_fail = Vec::new();
+    DefaultFramer
+        .frame_and_write(&mut multi_validation_fail, &valid_empty_table)
+        .unwrap();
+    DefaultFramer
+        .frame_and_write(&mut multi_validation_fail, &unaligned_root)
+        .unwrap();
+    DefaultFramer
+        .frame_and_write(&mut multi_validation_fail, &valid_empty_table)
+        .unwrap();
+    cases.push(multi_validation_fail);
+
+    // Multi-frame: valid empty table followed by over-limit length header.
+    let mut multi_over_limit = Vec::new();
+    DefaultFramer
+        .frame_and_write(&mut multi_over_limit, &valid_empty_table)
+        .unwrap();
+    multi_over_limit.extend_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+    cases.push(multi_over_limit);
+
+    for data in &cases {
+        for validate in [false, true] {
+            if !validate {
+                let deframer = DefaultDeframer::new().with_max_frame_len(LIMIT);
+                assert_reader_slice_parity(data, deframer);
+            } else {
+                let deframer = DefaultDeframer::new()
+                    .with_max_frame_len(LIMIT)
+                    .with_validator(TableRootValidator::new());
+                assert_reader_slice_parity(data, deframer);
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "xxhash", feature = "crc32", feature = "crc16"))]
+#[test]
+fn fuzz_promoted_checksum_and_validator_multi_frame_parity() {
+    use flatstream::checksum::Checksum;
+
+    fn run_for_checksum<C: Checksum + Copy>(checksum: C) {
+        const LIMIT: usize = 512;
+        let valid_empty_table: [u8; 12] = [
+            0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
+        ];
+        let unaligned_root: [u8; 8] = [0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let framer = ChecksumFramer::new(checksum);
+
+        // Case 1: Frame 0 valid table, Frame 1 valid checksum but invalid table root.
+        let mut s1 = Vec::new();
+        framer.frame_and_write(&mut s1, &valid_empty_table).unwrap();
+        let f0_end = s1.len();
+        framer.frame_and_write(&mut s1, &unaligned_root).unwrap();
+        let f1_end = s1.len();
+
+        let deframer = ChecksumDeframer::new(checksum)
+            .with_max_frame_len(LIMIT)
+            .with_validator(TableRootValidator::new());
+        let mut sr = StreamReader::new(std::io::Cursor::new(&s1), deframer);
+        let mut br = SliceReader::new(&s1, deframer);
+        let sf0 = sr.read_message_with_receipt().unwrap().unwrap();
+        let bf0 = br.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(sf0.payload, &valid_empty_table[..]);
+        assert_eq!(bf0.payload, &valid_empty_table[..]);
+        assert_eq!(sf0.receipt, bf0.receipt);
+        assert_eq!(sr.bytes_consumed(), f0_end as u64);
+        assert_eq!(br.bytes_consumed(), f0_end as u64);
+
+        let serr = sr.read_message_with_receipt().unwrap_err();
+        let berr = br.read_message_with_receipt().unwrap_err();
+        assert!(matches!(serr.kind(), ErrorKind::ValidationFailed { .. }));
+        assert!(matches!(berr.kind(), ErrorKind::ValidationFailed { .. }));
+        assert_eq!(sr.bytes_consumed(), f1_end as u64);
+        assert_eq!(br.bytes_consumed(), f1_end as u64);
+        assert!(sr.is_poisoned());
+        assert!(br.is_poisoned());
+
+        // Case 2: Frame 0 valid table, Frame 1 corrupted checksum byte.
+        let mut s2 = Vec::new();
+        framer.frame_and_write(&mut s2, &valid_empty_table).unwrap();
+        framer.frame_and_write(&mut s2, &valid_empty_table).unwrap();
+        s2[f0_end + 4] ^= 0x80; // flip first checksum byte of Frame 1
+        assert_reader_slice_parity(&s2, deframer);
+
+        // Case 3: Frame 0 valid table, Frame 1 over-bound length prefix.
+        let mut s3 = Vec::new();
+        framer.frame_and_write(&mut s3, &valid_empty_table).unwrap();
+        s3.extend_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+        s3.extend(std::iter::repeat_n(0xAAu8, C::SIZE));
+        assert_reader_slice_parity(&s3, deframer);
+    }
+
+    #[cfg(feature = "xxhash")]
+    run_for_checksum(XxHash64::new());
+    #[cfg(feature = "crc32")]
+    run_for_checksum(Crc32::new());
+    #[cfg(feature = "crc16")]
+    run_for_checksum(Crc16::new());
+}
+
+fn assert_reader_slice_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: D) {
+    let mut sr = StreamReader::new(std::io::Cursor::new(data), deframer);
+    let mut br = SliceReader::new(data, deframer);
+    loop {
+        match (
+            sr.read_message_with_receipt(),
+            br.read_message_with_receipt(),
+        ) {
+            (Ok(Some(sf)), Ok(Some(bf))) => {
+                assert_eq!(sf.payload, bf.payload);
+                assert_eq!(sf.receipt, bf.receipt);
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+            }
+            (Ok(None), Ok(None)) => {
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+                break;
+            }
+            (Err(se), Err(be)) => {
+                assert_eq!(
+                    std::mem::discriminant(se.kind()),
+                    std::mem::discriminant(be.kind()),
+                    "error mismatch: {se:?} vs {be:?}"
+                );
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+                if sr.is_poisoned() {
+                    assert!(matches!(
+                        sr.read_message().unwrap_err().kind(),
+                        ErrorKind::Poisoned
+                    ));
+                    assert!(matches!(
+                        br.read_message().unwrap_err().kind(),
+                        ErrorKind::Poisoned
+                    ));
+                }
+                break;
+            }
+            (s, b) => panic!("parity mismatch: {s:?} vs {b:?}"),
+        }
+    }
+}
