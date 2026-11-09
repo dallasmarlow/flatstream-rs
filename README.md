@@ -1011,10 +1011,12 @@ let writer = StreamWriter::new(file, DefaultFramer).with_memory_policy(policy);
 
 Policies apply to buffers the library owns — the writer's simple mode (`write()`) and the reader's internal buffer. In expert mode (`write_finished()`) you own the builder, so reclamation is your call. For custom allocators, see `with_memory_policy_and_factory`.
 
-The committed static-dispatch findings predate final writer fail-stop
-hardening. They remain useful as historical design evidence, but final
-per-frame deltas should be recollected before publication. Allocation behavior
-is enforced directly by `tests/allocation.rs`.
+In the pinned `rustc 1.99.0` instruction-count suite
+(`docs/benchmark/FINDINGS_STATIC_MEMORY_POLICY.md`), a static gate-open no-op
+policy over a pre-warmed builder inlines to zero net instruction overhead
+(`34,940` vs `34,943` instructions across 100 frames, `−0.03`
+instructions/frame). Allocation behavior is enforced directly by
+`tests/allocation.rs`.
 
 The reclaim itself trades a bounded re-growth cost for footprint: in a
 worst-case oscillation benchmark (a 1 MB burst followed by 1,100 small messages,

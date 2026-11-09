@@ -204,8 +204,14 @@ function, the same-run `end_to_end_workloads` counts are:
 In `end_to_end_workloads`, `write_accounted` vs `write_direct` includes
 `StreamWriter`'s internal `FlatBufferBuilder` ownership and first-call `Vec`
 growth interactions, which inflate the apparent default writer delta (+129.38 vs
-+76.61 on CRC-32). The `framing_only_workloads` table in §F1 removes that
-confounder and is the authoritative per-frame accounting measurement.
++76.61 on CRC-32). Similarly, on the `StreamReader` side,
+`framing_only_workloads` drives `Cursor<Vec<u8>>` (which invokes `Vec::as_slice`
+on every `read_exact` call, adding ~16–17 instructions per `read_exact` compared
+to `Cursor<&[u8]>`) so the owned `Vec<u8>` can be returned outside Callgrind's
+measured region, whereas `end_to_end_workloads` drives `Cursor<&[u8]>`. Within
+each group, direct and accounted arms use the exact same `Cursor` type, so
+within-group deltas remain properly paired; `framing_only_workloads` is the
+authoritative per-frame accounting measurement.
 
 ## Conclusion
 
