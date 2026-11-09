@@ -231,7 +231,7 @@ fn make_events(count: usize) -> Vec<TelemetryEvent> {
     (0..count as u64)
         .map(|i| TelemetryEvent {
             // Use non-zero device_id and value on every event so FlatBuffers table
-            // serialization always writes all three slots (36 B table payload).
+            // serialization always writes all three slots (48 B table payload).
             device_id: (i % 1000) + 1,
             timestamp: 1_672_531_200 + i,
             value: (i + 1) as f64 * 1.5,

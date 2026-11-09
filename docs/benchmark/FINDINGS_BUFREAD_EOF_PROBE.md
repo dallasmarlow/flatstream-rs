@@ -17,7 +17,7 @@ Predictions under test:
 
 1. **At 64 B payload size, replacing the two-call `read_exact` header probe with a `BufRead::fill_buf()` header probe (`bufread_header_probe`) will save at most ~1 ns/frame.** Against an in-memory `BufReader`, `read_exact` over 1 byte and 3/7 bytes already compiles to small constant-length loads from the `BufReader` buffer.
 2. **At ≥ 4 KiB payload size, the header probe delta will vanish into noise (< 1.5% of frame read time),** because payload `memcpy` (and CRC verification when enabled) dominates.
-3. **For callers whose wire bytes already sit in memory or `mmap`, `SliceReader` (`SliceDeframer`) will outperform any `BufRead` probe** because it eliminates both the `BufReader` staging buffer and the payload `read_exact` copy (`bufread_full_probe` can only avoid the payload copy when an entire frame happens to sit contiguously inside `BufReader`'s internal chunk).
+3. **For callers whose wire bytes already sit in memory or `mmap`, `SliceReader` (`SliceDeframer`) will outperform any `BufRead` probe** because it eliminates both the `BufReader` staging buffer and the payload copy into `buffer[..len]` (`bufread_full_probe` still copies out of `BufReader`'s 8 KiB internal buffer and can only coalesce the header+payload consume when an entire frame sits contiguously inside the current `BufReader` chunk).
 
 ## Methodology
 
@@ -25,9 +25,9 @@ The `"A8 BufRead EOF Probe"` benchmark group in `benches/read_path_copy.rs` comp
 
 | Arm | Source / Reader | Header / EOF Probe | Payload Handling |
 |---|---|---|---|
-| `read_two_call_probe` | `BufReader::with_capacity(64 KiB, Cursor<&[u8]>)` via `Deframer::read_and_deframe` | Shipped 2-call `read_exact(&mut hdr[..1])` + `read_exact(&mut hdr[1..])` | `read_exact(&mut buffer[..len])` |
-| `bufread_header_probe` | `BufReader::with_capacity(64 KiB, Cursor<&[u8]>)` | Prototype `BufRead::fill_buf()` single-slice header load when `avail >= HEADER_LEN` (fallback to `read_header` across buffer boundary) | `read_exact(&mut buffer[..len])` |
-| `bufread_full_probe` | `BufReader::with_capacity(64 KiB, Cursor<&[u8]>)` | Prototype `BufRead::fill_buf()` inspecting contiguous `HEADER_LEN + payload_len` inside `BufReader` | Borrows directly from `BufReader` buffer when contiguous; falls back to `read_exact` across chunk boundary |
+| `read_two_call_probe` | `BufReader::new(Cursor<&[u8]>)` (default 8 KiB buffer) via `Deframer::read_and_deframe` | Shipped 2-call `read_exact(&mut hdr[..1])` + `read_exact(&mut hdr[1..])` | `read_exact(&mut buffer[..len])` |
+| `bufread_header_probe` | `BufReader::new(Cursor<&[u8]>)` (default 8 KiB buffer) | Prototype `BufRead::fill_buf()` single-slice header load when `avail >= HEADER_LEN` (fallback to `read_header` across buffer boundary) | `read_exact(&mut buffer[..len])` |
+| `bufread_full_probe` | `BufReader::new(Cursor<&[u8]>)` (default 8 KiB buffer) | Prototype `BufRead::fill_buf()` inspecting contiguous `HEADER_LEN + payload_len` inside `BufReader` | Single `copy_from_slice` into `buffer[..len]` + single `consume(total)` when contiguous; falls back to `prototype_bufread_header_probe` across chunk boundary |
 | `slice_reader` | `SliceReader::new(&wire, ...)` | Shipped `SliceDeframer::deframe_slice` | Zero-copy `&'src [u8]` slice borrow |
 
 ### Environment
@@ -58,7 +58,7 @@ Per-frame latency is computed from Criterion's per-pass median divided by the ex
 | `crc32/4096B` | 2,040 | `941.66 µs` `[937.32, 947.31]` (`461.60 ns`) | `929.74 µs` `[926.61, 933.22]` (`455.75 ns`) | **`−5.84 ns/frame` (`−1.27%`)** | `936.72 µs` `[931.81, 942.18]` (`459.18 ns`) | **`728.33 µs`** `[725.92, 730.83]` (**`357.02 ns`**) |
 
 1. **The `BufRead::fill_buf()` header probe (`bufread_header_probe`) saves only `0.67–1.14 ns/frame` on 64 B frames and `0.63–1.27%` on 4 KiB frames.**
-2. **Even if `BufRead::fill_buf()` is extended to borrow full frames when contiguous (`bufread_full_probe`), it offers no gain at 4 KiB (`105.97 ns` vs `105.42 ns` default; `459.18 ns` vs `461.60 ns` CRC-32)** because `BufReader` still has to refill its 64 KiB staging buffer from the underlying `Read` source (performing the same `memcpy`) and fall back to `read_exact` whenever a frame straddles the 64 KiB `BufReader` chunk boundary.
+2. **Even when `BufRead::fill_buf()` is extended to consume the entire frame in one step when contiguous (`bufread_full_probe`), it offers no gain at 4 KiB (`105.97 ns` vs `105.42 ns` default; `459.18 ns` vs `461.60 ns` CRC-32)** because `BufReader` still refills its 8 KiB staging buffer from the underlying `Read` source and copies the payload into `buffer[..len]`, and because a `4,096 B` payload frame (`4,100 B` default / `4,104 B` CRC-32 on the wire) leaves only `4,092 B` / `4,088 B` in the 8 KiB `BufReader` buffer after the first frame, causing every second frame to straddle the chunk boundary and fall back to `prototype_bufread_header_probe`.
 3. **`SliceReader` (`slice_reader`) is strictly faster across every configuration (`3.07 ns` vs `5.94 ns` at `default/64B`; `4.21 ns` vs `104.75 ns` at `default/4096B`; `5.17 ns` vs `7.81 ns` at `crc32/64B`; `357.02 ns` vs `455.75 ns` at `crc32/4096B`)** without any chunk-straddling fallback or `BufReader` staging copy.
 
 ## Conclusion
@@ -71,4 +71,4 @@ Per-frame latency is computed from Criterion's per-pass median divided by the ex
 ## Threats to validity
 
 1. **In-memory `Cursor<&[u8]>` beneath `BufReader`:** The underlying `Read` source in this benchmark is `Cursor<&[u8]>`, so `BufReader` refills are in-memory `memcpy`s rather than OS `read(2)` syscalls. Over a real `File` or socket wrapped in `BufReader`, syscall and page-cache costs are larger still, making a `~0.7–1.1 ns/frame` header-probe difference an even smaller fraction of total read time.
-2. **64 KiB `BufReader` chunk size:** `BufReader::with_capacity(64 * 1024, ...)` was chosen to minimize refill frequency; with `std::io::BufReader`'s default 8 KiB capacity, 4 KiB frames straddle buffer boundaries ~50% of the time, further reducing any `fill_buf()` fast-path hit rate.
+2. **Default 8 KiB `BufReader` chunk size:** `std::io::BufReader::new` uses an 8 KiB (`8,192 B`) buffer, so `64 B` frames (`68 B` / `72 B` on the wire) hit the contiguous fast path ~99% of the time (~120 frames per refill), whereas `4,096 B` frames (`4,100 B` / `4,104 B` on the wire) straddle the buffer boundary on every second frame. Even with a larger `BufReader` capacity, `BufReader` still performs two copies (source → `BufReader` buffer → `Deframer` payload buffer), whereas `SliceReader` performs zero copies.

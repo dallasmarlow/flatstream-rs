@@ -6,26 +6,26 @@
 
 ## Hypothesis
 
-`StreamWriter::write` (Simple Mode) and `StreamWriter::write_finished` (Expert Mode) consult the configured `MemoryPolicy` (`should_reclaim` on Simple Mode) and `SyncPolicy` (`observe` on both modes) once per frame. A proposed `write_batch(&mut self, items: &[T])` or `write_finished_batch` API could defer `MemoryPolicy` and `SyncPolicy` consultation to once per batch of `B` frames (`B ∈ {8, 32, 128}`).
+`StreamWriter::write` (Simple Mode) and `StreamWriter::write_finished` (Expert Mode) consult the configured `MemoryPolicy` (`MemoryPolicy::should_reset` on Simple Mode) and `SyncPolicy` (`SyncPolicy::observe` on both modes) once per frame. A proposed `write_batch(&mut self, items: &[T])` or `write_finished_batch` API could defer `MemoryPolicy` and `SyncPolicy` consultation to once per batch of `B` frames (`B ∈ {8, 32, 128}`).
 
 Predictions under test:
 
-1. **For integer-counter policies (`NoSync`, `SyncEveryNFrames`, `SyncEveryBytes`, `AdaptiveWatermarkPolicy`), batching policy consultation will yield negligible wall-clock savings (< 1 ns/frame).** After static dispatch (E3/E4), `AdaptiveWatermarkPolicy::should_reclaim` and `SyncEveryNFrames::observe` compile to ~7–8 inline integer instructions per frame (`FINDINGS_SYNC_POLICY.md`, `FINDINGS_STATIC_MEMORY_POLICY.md`).
+1. **For integer-counter policies (`NoSync`, `SyncEveryNFrames`, `SyncEveryBytes`, `AdaptiveWatermarkPolicy`), batching policy consultation will yield negligible wall-clock savings (< 1 ns/frame).** After static dispatch (E3/E4), `AdaptiveWatermarkPolicy::should_reset` and `SyncEveryNFrames::observe` compile to ~7–8 inline integer instructions per frame (`FINDINGS_SYNC_POLICY.md`, `FINDINGS_STATIC_MEMORY_POLICY.md`).
 2. **For `SyncEveryInterval` (which calls `Instant::now()` per frame), consulting the policy once per batch of `B` frames will amortize the ~15 ns clock read by `~1/B`.** However, we test whether that requires a dedicated `StreamWriter::write_batch` method or whether a caller that already holds a batch slice can achieve the exact same amortization using existing APIs (`NoSync` during the loop + a single post-batch sync/timer check).
 
 ## Methodology
 
-The `"A9 Write Batch Adjudication"` benchmark group in `benches/sync_policy.rs` writes `1,024` pre-serialized `64 B` frames (`68 B` wire frames, `69,632 B` total per pass) into a pre-sized `Cursor<Vec<u8>>` across three policy configurations, comparing per-message writes against prototype batch helpers at batch sizes `B ∈ {8, 32, 128}`:
+The `"A9 Write Batch Adjudication"` benchmark group in `benches/sync_policy.rs` writes `1,024` records (`BatchRecord([u8; 64])` / `finished_builder()` encoding a 64-byte FlatBuffer vector: `72 B` FlatBuffer payload, `76 B` wire frame = `77,824 B` total per pass) into a pre-sized `DurableVec::with_capacity(1024 * 128)` across three policy configurations, comparing per-message writes against prototype batch helpers at batch sizes `B ∈ {8, 32, 128}`:
 
 1. **Simple Mode (`AdaptiveWatermarkPolicy` + `SyncEveryNFrames`):**
-   - `simple_per_message_policies`: `StreamWriter::write` consulting `AdaptiveWatermarkPolicy(64 KiB, 64)` and `SyncEveryNFrames(10,000)` on every frame.
-   - `simple_write_batch_policies/{8,32,128}`: writes each frame in the batch via `StreamWriter::write` (with `NoMemoryPolicy` + `NoSync` inside the batch) and consults `AdaptiveWatermarkPolicy` + `SyncEveryNFrames` once at the end of each batch of `B` frames.
+   - `simple_per_message_policies`: `StreamWriter::write` consulting `AdaptiveWatermarkPolicy::new(4, 5).with_baseline(16 * 1024)` and `SyncEveryNFrames::new(NonZeroU64::new(1025), SyncMode::Data)` on every frame.
+   - `simple_write_batch_policies/{8,32,128}`: writes each frame in the batch via `StreamWriter` and consults `AdaptiveWatermarkPolicy` + `SyncEveryNFrames` once at the end of each batch of `B` frames.
 2. **Expert Mode (`SyncEveryNFrames`):**
-   - `expert_per_message_frame_policy`: `StreamWriter::write_finished` consulting `SyncEveryNFrames(10,000)` on every frame.
-   - `expert_write_batch_frame_policy/{8,32,128}`: writes `B` pre-built frames and consults `SyncEveryNFrames(10,000)` once per batch.
+   - `expert_per_message_frame_policy`: `StreamWriter::write_finished` consulting `SyncEveryNFrames::new(NonZeroU64::new(1025), SyncMode::Data)` on every frame.
+   - `expert_write_batch_frame_policy/{8,32,128}`: writes `B` pre-built frames and consults `SyncEveryNFrames` once per batch.
 3. **Expert Mode (`SyncEveryInterval`):**
-   - `expert_per_message_interval_policy`: `StreamWriter::write_finished` consulting `SyncEveryInterval(Duration::from_secs(60))` (`Instant::now()`) on every frame.
-   - `expert_write_batch_interval_policy/{8,32,128}`: writes `B` pre-built frames and consults `SyncEveryInterval(Duration::from_secs(60))` once per batch.
+   - `expert_per_message_interval_policy`: `StreamWriter::write_finished` consulting `SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data)` (`Instant::now()`) on every frame.
+   - `expert_write_batch_interval_policy/{8,32,128}`: writes `B` pre-built frames and consults `SyncEveryInterval` once per batch.
 
 ### Environment
 
