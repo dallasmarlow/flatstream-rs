@@ -5,11 +5,29 @@ use flatstream::{
     compute_file_digest, compute_slice_digest, read_frame_at, ChecksumAlgoId, DeframerExt, Error,
     ErrorKind, FrameReceipt, FramingProfile, Manifest, RecoveryEnd, Result, SegmentEntry,
     SegmentState, SliceReader, StreamReader, StreamSerialize, StreamWriter, TableRootValidator,
-    Validator, FRAMING_GENERATION_V2, MANIFEST_FILE_NAME, MANIFEST_TEMP_FILE_NAME,
-    MANIFEST_VERSION_V1,
+    Validator, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
+    MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+
+fn domain_crc32(data: &[u8]) -> u32 {
+    let mut buf = Vec::with_capacity(MANIFEST_CRC_DOMAIN.len() + data.len());
+    buf.extend_from_slice(MANIFEST_CRC_DOMAIN);
+    buf.extend_from_slice(data);
+    compute_slice_digest(&buf) as u32
+}
+
+fn resign_manifest_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
+    let total_len = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&total_len.to_le_bytes());
+    let header_crc = domain_crc32(&bytes[0..8]);
+    bytes[8..12].copy_from_slice(&header_crc.to_le_bytes());
+    let body_end = bytes.len() - 4;
+    let body_crc = domain_crc32(&bytes[..body_end]);
+    bytes[body_end..].copy_from_slice(&body_crc.to_le_bytes());
+    bytes
+}
 
 struct JournalEvent<'a> {
     seq: u64,
@@ -219,10 +237,21 @@ fn truncated_and_corrupted_on_disk_manifests_are_rejected() {
         );
     }
 
-    // Corrupting any body or CRC byte on disk must fail with ChecksumMismatch.
-    for pos in [0usize, 2, 8, full_bytes.len() / 2, full_bytes.len() - 1] {
+    // Corrupting any header, total_byte_len (4..8), header CRC (8..12), body,
+    // or trailing CRC byte on disk must fail with ChecksumMismatch.
+    for pos in [
+        0usize,
+        2,
+        4,
+        5,
+        8,
+        11,
+        12,
+        full_bytes.len() / 2,
+        full_bytes.len() - 1,
+    ] {
         let mut bad = full_bytes.clone();
-        bad[pos] ^= 0x80;
+        bad[pos] ^= 0x01;
         std::fs::write(&manifest_path, &bad).expect("write corrupted");
         let err = Manifest::read_from(&manifest_path).unwrap_err();
         assert!(
@@ -243,6 +272,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
     manifest.write_to_dir(dir).expect("write");
 
     let loaded = Manifest::read_from_dir(dir).expect("read");
+    let valid_bytes = loaded.encode().expect("encode valid");
 
     // 1. Wrong application id -> rejected before constructing any reader.
     let err = loaded
@@ -263,53 +293,82 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 
     // 4. Signed on-disk manifest with unknown framing generation (e.g. v99).
-    let mut future_framing = loaded.clone();
-    future_framing.default_framing.framing_generation = 99;
+    // Header is 12B, app_id_len is 2B (13), app_id is 13B -> default_framing starts at offset 27.
+    let mut future_framing = valid_bytes.clone();
+    future_framing[27..29].copy_from_slice(&99u16.to_le_bytes());
     std::fs::write(
         Manifest::manifest_path(dir),
-        future_framing.encode_unvalidated().unwrap(),
+        resign_manifest_bytes(future_framing),
     )
     .expect("write future framing");
     let err = Manifest::read_from_dir(dir).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 
     // 5. Signed on-disk manifest with mismatched checksum_width (e.g. XXH3-64 with width 4).
-    let mut bad_width = loaded.clone();
-    bad_width.default_framing =
-        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::XxHash64, 4);
+    let mut bad_width = valid_bytes.clone();
+    bad_width[27..29].copy_from_slice(&FRAMING_GENERATION_V2.to_le_bytes());
+    bad_width[29] = ChecksumAlgoId::XxHash64.id();
+    bad_width[30] = 4;
     std::fs::write(
         Manifest::manifest_path(dir),
-        bad_width.encode_unvalidated().unwrap(),
+        resign_manifest_bytes(bad_width),
     )
     .expect("write bad width");
     let err = Manifest::read_from_dir(dir).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 
-    // 6. Signed on-disk manifest with duplicate segment file_name.
-    let mut dup_files = loaded.clone();
-    dup_files.segments.push(SegmentEntry::new_active(
-        1,
-        "00000000.seg",
-        FramingProfile::plain(),
-        1,
-    ));
-    std::fs::write(
-        Manifest::manifest_path(dir),
-        dup_files.encode_unvalidated().unwrap(),
-    )
-    .expect("write dup_files");
-    let err = Manifest::read_from_dir(dir).unwrap_err();
-    assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
+    // 6. Signed on-disk manifest with duplicate segment file_name (exact and case-insensitive).
+    let mut two_seg = loaded.clone();
+    two_seg.add_active_segment_default_name(1).expect("seg 1");
+    for dup_target in [b"00000000.seg", b"00000000.SEG"] {
+        let mut raw = two_seg.encode().expect("encode two_seg");
+        let needle = b"00000001.seg";
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("find second segment name");
+        raw[pos..pos + needle.len()].copy_from_slice(dup_target);
+        std::fs::write(Manifest::manifest_path(dir), resign_manifest_bytes(raw))
+            .expect("write dup_files");
+        let err = Manifest::read_from_dir(dir).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
+    }
 
     // 7. Signed on-disk manifest with path-traversal segment file_name.
-    let mut bad_name = loaded;
-    bad_name.segments[0].file_name = "../escape.seg".to_owned();
+    let mut one_seg_13 = Manifest::new("palim-journal", FramingProfile::plain(), 1);
+    one_seg_13
+        .add_active_segment(0, "000000000.seg")
+        .expect("13-char name");
+    let mut raw_bad_name = one_seg_13.encode().expect("encode one_seg_13");
+    let needle = b"000000000.seg";
+    let pos = raw_bad_name
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("find segment name");
+    raw_bad_name[pos..pos + needle.len()].copy_from_slice(b"../escape.seg");
     std::fs::write(
         Manifest::manifest_path(dir),
-        bad_name.encode_unvalidated().unwrap(),
+        resign_manifest_bytes(raw_bad_name),
     )
     .expect("write bad_name");
     let err = Manifest::read_from_dir(dir).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
+
+    // 8. Pre-open validation in seal_segment_file rejects an invalid mutated file_name
+    //    before opening any path on disk, and case-insensitive MANIFEST collisions are rejected.
+    let mut mutated = loaded;
+    assert!(mutated.add_active_segment(1, "manifest").is_err());
+    assert!(mutated.add_active_segment(1, "Manifest.tmp").is_err());
+    assert!(mutated
+        .add_segment(SegmentEntry::new_active(
+            1,
+            "00000000.SEG",
+            FramingProfile::plain(),
+            1,
+        ))
+        .is_err());
+    mutated.segments[0].file_name = "../escape.seg".to_owned();
+    let err = mutated.seal_segment_file(dir, 0).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 }
 

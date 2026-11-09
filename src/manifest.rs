@@ -78,8 +78,8 @@ pub const MANIFEST_CRC_DOMAIN: &[u8] = b"flatstream.manifest.v1";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// Minimum byte length of a valid encoded v1 manifest:
-/// 8B header + 3B min `app_id` + 4B framing + 4B schema_gen + 2B `schema_id` + 4B seg_count + 4B CRC.
-const MIN_MANIFEST_BYTES: usize = 29;
+/// 12B header + 3B min `app_id` + 4B framing + 4B schema_gen + 2B `schema_id` + 4B seg_count + 4B CRC.
+const MIN_MANIFEST_BYTES: usize = 33;
 
 const ENTRY_FLAG_HAS_SEQ_RANGE: u8 = 1 << 0;
 const ENTRY_FLAG_HAS_FRAME_COUNT: u8 = 1 << 1;
@@ -600,7 +600,9 @@ pub fn validate_segment_file_name(file_name: &str) -> Result<()> {
             "manifest segment file_name must not be '.' or '..'",
         ));
     }
-    if file_name == MANIFEST_FILE_NAME || file_name == MANIFEST_TEMP_FILE_NAME {
+    if file_name.eq_ignore_ascii_case(MANIFEST_FILE_NAME)
+        || file_name.eq_ignore_ascii_case(MANIFEST_TEMP_FILE_NAME)
+    {
         return Err(Error::invalid_frame(
             "manifest segment file_name must not collide with MANIFEST or MANIFEST.tmp",
         ));
@@ -1034,7 +1036,7 @@ impl Manifest {
         if self
             .segments
             .iter()
-            .any(|existing| existing.file_name == entry.file_name)
+            .any(|existing| existing.file_name.eq_ignore_ascii_case(&entry.file_name))
         {
             return Err(Error::invalid_frame(
                 "duplicate segment file_name in manifest",
@@ -1104,10 +1106,11 @@ impl Manifest {
     /// Computes `(byte_len, content_hash)` from the segment file on disk inside
     /// `dir` and marks `segment_id` as [`SegmentState::Sealed`].
     pub fn seal_segment_file(&mut self, dir: &Path, segment_id: u64) -> Result<&mut SegmentEntry> {
-        let path = self
+        let entry = self
             .segment(segment_id)
-            .ok_or_else(|| Error::invalid_frame("segment_id not found in manifest"))?
-            .file_path(dir);
+            .ok_or_else(|| Error::invalid_frame("segment_id not found in manifest"))?;
+        entry.validate()?;
+        let path = entry.file_path(dir);
         let (byte_len, content_hash) = compute_file_digest(&path)?;
         self.seal_segment(segment_id, byte_len, content_hash)
     }
@@ -1195,7 +1198,7 @@ impl Manifest {
                     None,
                 ));
             }
-            if !seen_names.insert(entry.file_name.as_str()) {
+            if !seen_names.insert(entry.file_name.to_ascii_lowercase()) {
                 return Err(Error::invalid_frame(
                     "duplicate segment file_name in manifest",
                 ));
@@ -1259,21 +1262,15 @@ impl Manifest {
     }
 
     /// Validates this manifest and encodes it into its canonical deterministic
-    /// binary representation with a trailing domain-separated CRC-32/ISO-HDLC
-    /// checksum.
+    /// binary representation with a domain-separated header CRC-32/ISO-HDLC and
+    /// trailing body CRC-32/ISO-HDLC checksum.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.encode_raw_with_flags(0)
     }
 
-    /// Encodes the manifest's fields and signs them with the domain-separated
-    /// CRC-32/ISO-HDLC without running `self.validate()` first.
-    ///
-    /// Useful in fault-injection tests to synthesize validly signed manifests
-    /// carrying unknown future versions, unsupported framing generations, or
-    /// mismatched checksum widths and prove that [`Manifest::decode`] and
-    /// [`Manifest::read_from`] reject them.
-    pub fn encode_unvalidated(&self) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    fn encode_unvalidated(&self) -> Result<Vec<u8>> {
         self.encode_raw_with_flags(0)
     }
 
@@ -1288,11 +1285,13 @@ impl Manifest {
             Error::invalid_frame("manifest segment count exceeds u32::MAX during encode")
         })?;
 
-        let mut out = Vec::with_capacity(64 + self.segments.len() * 48);
-        // 8-byte header: [manifest_version: u16 LE][flags: u16 LE][total_byte_len: u32 LE]
+        let mut out = Vec::with_capacity(68 + self.segments.len() * 48);
+        // 12-byte header:
+        // [manifest_version: u16 LE][flags: u16 LE][total_byte_len: u32 LE][header_crc32: u32 LE]
         out.extend_from_slice(&self.manifest_version.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // total_byte_len patched below
+        out.extend_from_slice(&0u32.to_le_bytes()); // header_crc32 patched below
 
         // Manifest-level fields
         out.extend_from_slice(&app_id_len.to_le_bytes());
@@ -1378,6 +1377,9 @@ impl Manifest {
             .map_err(|_| Error::invalid_frame("manifest byte length exceeds u32::MAX"))?;
         out[4..8].copy_from_slice(&total_len_u32.to_le_bytes());
 
+        let header_crc = compute_manifest_crc32(&out[0..8]);
+        out[8..12].copy_from_slice(&header_crc.to_le_bytes());
+
         let crc = compute_manifest_crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         Ok(out)
@@ -1388,26 +1390,42 @@ impl Manifest {
     ///
     /// - Any truncated prefix of a valid manifest returns
     ///   [`ErrorKind::UnexpectedEof`](crate::ErrorKind::UnexpectedEof).
-    /// - Any bit-flip or byte corruption in a complete manifest is caught by
-    ///   the domain-separated CRC-32/ISO-HDLC check before body allocations and
+    /// - Any bit-flip or byte corruption in a complete manifest (including in
+    ///   `total_byte_len` or header fields) is caught by the domain-separated
+    ///   header or body CRC-32/ISO-HDLC check before body allocations and
     ///   returns [`ErrorKind::ChecksumMismatch`](crate::ErrorKind::ChecksumMismatch).
     /// - Unsupported versions, nonzero reserved flags, unknown framing
     ///   generations, mismatched checksum widths, or invalid/duplicate file
     ///   names return [`ErrorKind::InvalidFrame`](crate::ErrorKind::InvalidFrame).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 8 {
+        if bytes.len() < 12 {
             return Err(Error::unexpected_eof());
         }
+
+        // Verify the 12-byte header CRC-32 over bytes[0..8] before trusting
+        // `declared_total_len` or any other header field.
+        let expected_header_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let calculated_header_crc = compute_manifest_crc32(&bytes[0..8]);
+        if calculated_header_crc != expected_header_crc {
+            return Err(Error::checksum_mismatch(
+                u64::from(expected_header_crc),
+                u64::from(calculated_header_crc),
+            ));
+        }
+
         let manifest_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
         let flags = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
         let declared_total_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
 
-        if (MIN_MANIFEST_BYTES..=MAX_MANIFEST_BYTES).contains(&declared_total_len)
-            && bytes.len() < declared_total_len
-        {
-            return Err(Error::unexpected_eof());
+        if !(MIN_MANIFEST_BYTES..=MAX_MANIFEST_BYTES).contains(&declared_total_len) {
+            return Err(Error::invalid_frame_with(
+                "manifest declared total_byte_len is outside valid bounds",
+                Some(declared_total_len),
+                Some(bytes.len()),
+                Some(MAX_MANIFEST_BYTES),
+            ));
         }
-        if bytes.len() < MIN_MANIFEST_BYTES {
+        if bytes.len() < declared_total_len {
             return Err(Error::unexpected_eof());
         }
         if bytes.len() > MAX_MANIFEST_BYTES {
@@ -1454,7 +1472,7 @@ impl Manifest {
             ));
         }
 
-        let mut cursor = 8usize;
+        let mut cursor = 12usize;
         let app_id = read_str_u16(body, &mut cursor, "manifest app_id is not valid UTF-8")?;
         let default_framing = read_framing_profile(body, &mut cursor)?;
         let default_schema_generation = read_u32(body, &mut cursor)?;
@@ -1842,8 +1860,9 @@ mod tests {
             );
         }
 
-        // Single-byte corruption sweep across the body and CRC trailer.
-        for offset in (0..encoded.len()).filter(|&i| !(4..8).contains(&i)) {
+        // Exhaustive every-byte corruption sweep across the entire manifest
+        // (including header fields, total_byte_len, header CRC, body, and trailing CRC).
+        for offset in 0..encoded.len() {
             let mut corrupted = encoded.clone();
             corrupted[offset] ^= 0x01;
             let err = Manifest::decode(&corrupted).unwrap_err();
@@ -1898,7 +1917,7 @@ mod tests {
             ErrorKind::InvalidFrame { .. }
         ));
 
-        // Invalid segment file names
+        // Invalid segment file names (including case-insensitive MANIFEST / MANIFEST.tmp collisions)
         for invalid_name in [
             "",
             ".",
@@ -1909,7 +1928,11 @@ mod tests {
             "/abs.seg",
             "C:drive.seg",
             "MANIFEST",
+            "manifest",
+            "Manifest",
             "MANIFEST.tmp",
+            "manifest.tmp",
+            "Manifest.TMP",
             "bad\0.seg",
         ] {
             assert!(
@@ -1918,11 +1941,23 @@ mod tests {
             );
         }
 
-        // Duplicate segment_id and duplicate file_name
+        // Duplicate segment_id and duplicate file_name (including case-insensitive collision)
         let mut dup = Manifest::new("app", FramingProfile::plain(), 1);
         dup.add_active_segment(0, "00000000.seg").unwrap();
         assert!(dup.add_active_segment(0, "00000001.seg").is_err());
         assert!(dup.add_active_segment(1, "00000000.seg").is_err());
+        assert!(dup.add_active_segment(1, "00000000.SEG").is_err());
+
+        dup.segments.push(SegmentEntry::new_active(
+            1,
+            "00000000.SEG",
+            FramingProfile::plain(),
+            1,
+        ));
+        assert!(matches!(
+            dup.validate().unwrap_err().kind(),
+            ErrorKind::InvalidFrame { .. }
+        ));
     }
 
     #[test]
