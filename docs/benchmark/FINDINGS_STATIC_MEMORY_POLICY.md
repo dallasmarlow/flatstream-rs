@@ -1,10 +1,11 @@
 # Findings: static memory-policy dispatch
 
-**Author:** maintainer-directed memory-policy refactor
-**Date:** 2026-07-25
-**Status:** historical pre-final-writer measurement — static-dispatch and
-allocation conclusions remain, but exact writer instruction/time deltas predate
-the final fail-stop gate and should be recollected before publication
+**Author:** maintainer-directed memory-policy refactor (instruction counts refreshed in A5)
+**Date:** 2026-11-09 (initial E4 collection: 2026-07-25)
+**Status:** complete — writer instruction counts refreshed in A5 with split
+`framing_only_workloads` and `end_to_end_workloads` Gungraun groups on
+`rustc 1.99.0` (`docs/benchmark/raw/a5_instruction_counts.txt`); Criterion and
+historical `e3`/`e4` snapshots retained locally.
 
 ## Hypothesis
 
@@ -40,18 +41,22 @@ bookkeeping without reclaiming.
 
 ### Instruction counts
 
-`scripts/instruction_counts.sh` runs the 100-frame writer workloads under the
-pinned aarch64 Linux / Rust 1.97.1 / Valgrind / Gungraun environment. Raw output:
-`docs/benchmark/raw/e4_instruction_counts.txt`. The preceding pinned run is
-preserved in `e3_instruction_counts.txt`, providing the pre-refactor default
-writer count in the same container/toolchain configuration.
+`scripts/instruction_counts.sh` runs the 100-frame writer workloads in the
+pinned aarch64 Linux container (`rust:1.99.0-bookworm`, `rustc 1.99.0
+(b940084d7 2026-09-28)`, LLVM `23.1.1`, `aarch64-unknown-linux-gnu`,
+`valgrind-3.19.0`, `gungraun-runner 0.19.4`, `flatbuffers 25.12.19`,
+`crc32fast 1.5.0`). Raw output: `docs/benchmark/raw/a5_instruction_counts.txt`.
+The initial E4 refactor transition (`e3_instruction_counts.txt` →
+`e4_instruction_counts.txt` on `rustc 1.97.1`) is also retained locally for the
+historical `Option`-removal comparison in §F1.
 
 ## Findings
 
-### F1. Default writer
+### F1. Default writer (initial `Option<Box<dyn MemoryPolicy>>` removal)
 
-The pinned default writer fell from 27,592 to 26,771 instructions per 100
-frames after removing the `Option` check:
+In the initial E4 transition (`rustc 1.97.1`), the pinned default writer fell
+from 27,592 to 26,771 instructions per 100 frames after removing the `Option`
+check:
 
 - **−821 instructions / 100 frames**
 - **−8.21 instructions/frame**
@@ -68,17 +73,31 @@ This is the categorical goal: the default type now carries the zero-sized
 | static gate-open no-op | 8.353 | +0.024 ns (+0.29%; confidence intervals overlap) |
 | static adaptive, inactive | 10.826 | +2.498 ns (+30.0 %) |
 
-Criterion cannot resolve a cost for the static no-op policy. The pinned
-instruction counts can:
+Criterion cannot resolve a cost for the static no-op policy. In the A5
+refreshed pinned instruction-count run (`docs/benchmark/raw/a5_instruction_counts.txt`,
+`rustc 1.99.0` / LLVM `23.1.1`), the matched-sink `framing_only_workloads`
+group compares `NoMemoryPolicy` against `GateOpenNoOp` (1-byte baseline) over
+an identical pre-warmed `FlatBufferBuilder` and preallocated 8 KiB
+`CountedDurable` sink:
 
-| Configuration | Instructions / 100 frames | Delta |
-|---|---:|---:|
-| default | 26,771 | — |
-| static memory policy, not due | 28,585 | +1,814 (+6.8%; 18.14/frame) |
+| Group | Configuration | Instructions / 100 frames | Delta |
+|---|---|---:|---:|
+| `framing_only_workloads` | `framing_write_default_warmed` (`NoMemoryPolicy`) | 34,943 | — |
+| `framing_only_workloads` | `framing_write_static_memory_policy_not_due` (`GateOpenNoOp`) | 34,940 | **−3 (−0.01%; −0.03/frame)** |
+| `end_to_end_workloads` | `write_default` (`NoMemoryPolicy`, `Cursor<&mut Vec<u8>>`) | 38,859 | — |
+| `end_to_end_workloads` | `write_static_memory_policy_not_due` (`GateOpenNoOp`, `Cursor<Vec<u8>>`) | 38,344 | −515 (sink-wrapper difference; see note) |
 
-The installed path is dispatch-free, not work-free: the 18 instructions/frame
-cover the capacity probe, baseline comparison, and inlined no-op decision. The
-adaptive policy's larger wall-clock delta is its actual ratio/counter logic.
+Under `rustc 1.99.0` (LLVM 23.1.1), when the internal builder is pre-warmed and
+`GateOpenNoOp::should_reset` returns `None` unconditionally, LLVM inlines
+`WriterBuilderSlot::after_write` and optimizes the baseline comparison +
+no-op decision down to **zero measurable instruction overhead** (−3 instructions
+across 100 frames in `framing_only_workloads`). (In `end_to_end_workloads`,
+`write_default` writes to `Cursor<&mut Vec<u8>>` while
+`write_static_memory_policy_not_due` writes to `Cursor<Vec<u8>>` and calls
+`into_inner()`, so the −515 delta there reflects sink construction rather than
+policy dispatch; the matched-sink `framing_only_workloads` pair is the
+authoritative arbiter.) The adaptive policy's larger wall-clock delta (+2.498
+ns/write) is its actual ratio/counter logic.
 
 ### F3. Reader policy
 
@@ -104,11 +123,14 @@ churn free.
 
 ## Conclusion
 
-Memory policies are now statically dispatched on both writer and reader.
-The default path removes 8.21 instructions/frame from the prior implementation.
-An installed gate-open no-op costs 18.14 instructions/frame but no resolvable
-wall-clock time in the writer microbenchmark; adaptive policy bookkeeping
-remains measurable because it is real policy work rather than dispatch.
+Memory policies are statically dispatched on both writer and reader. Removing
+the `Option<Box<dyn MemoryPolicy>>` indirection eliminated 8.21
+instructions/frame from the default writer path. Under `rustc 1.99.0` (LLVM
+23.1.1), an installed gate-open no-op policy adds **zero measurable
+instructions/frame** (−0.03/frame in `framing_only_workloads`) and no
+resolvable wall-clock time in the writer microbenchmark; adaptive policy
+bookkeeping remains measurable (+2.498 ns/write) because it is real policy work
+rather than dispatch.
 
 ## Threats to validity
 

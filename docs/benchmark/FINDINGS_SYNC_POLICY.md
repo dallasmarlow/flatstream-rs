@@ -1,11 +1,11 @@
 # Findings: static durability-policy cost and checkpoint cadence
 
-**Author:** maintainer-directed E3 implementation
-**Date:** 2026-07-24
-**Status:** historical pre-final-writer measurements — Criterion and pinned
-instruction-count raw outputs retained locally. Final writer hardening and the restored
-interval policy are not characterized by these dispatch numbers; retain the
-cadence/storage findings, but recollect before publishing per-frame policy cost.
+**Author:** maintainer-directed E3 implementation (instruction counts refreshed in A5)
+**Date:** 2026-11-09 (initial E3 collection: 2026-07-24)
+**Status:** complete — per-frame policy dispatch instruction counts refreshed in
+A5 with split `framing_only_workloads` and `end_to_end_workloads` Gungraun
+groups on `rustc 1.99.0` (`docs/benchmark/raw/a5_instruction_counts.txt`);
+Criterion cadence runs and earlier snapshots retained locally.
 
 ## Hypothesis
 
@@ -102,34 +102,43 @@ only after naming the checkpoint policy.
 
 ### F4. Instruction counts
 
-The latest pinned aarch64 Linux Gungraun run
-(`docs/benchmark/raw/e4_instruction_counts.txt`) counted 100 end-to-end default
-writes after the static-memory refactor:
+The A5 pinned aarch64 Linux Gungraun run
+(`docs/benchmark/raw/a5_instruction_counts.txt`; `rustc 1.99.0 (b940084d7
+2026-09-28)`, LLVM `23.1.1`, `aarch64-unknown-linux-gnu` in
+`rust:1.99.0-bookworm`, `valgrind-3.19.0`, `gungraun-runner 0.19.4`,
+`flatbuffers 25.12.19`, `crc32fast 1.5.0`) counted 100 default writes across
+both the isolated `framing_only_workloads` group (pre-warmed internal
+`FlatBufferBuilder` and preallocated 8 KiB `CountedDurable` sink, returning the
+writer outside Callgrind's measured section) and the `end_to_end_workloads`
+continuity group:
 
-| Configuration | Instructions / 100 frames | Delta |
-|---|---:|---:|
-| default `NoSync` | 26,771 | — |
-| static policy, not due | 29,785 | **+3,014 (+11.3%; 30.14/frame)** |
-| static policy, one mock checkpoint | 30,095 | **+3,324 (+12.4%; 33.24/frame)** |
+| Group | Configuration | Instructions / 100 frames | Delta |
+|---|---|---:|---:|
+| `framing_only_workloads` | `framing_write_default_warmed` (`NoSync`) | 34,943 | — |
+| `framing_only_workloads` | `framing_write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 35,645 | **+702 (+2.01%; +7.02/frame)** |
+| `framing_only_workloads` | `framing_write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 35,654 | **+711 (+2.03%; +7.11/frame)** |
+| `end_to_end_workloads` | `write_default` (`NoSync`) | 38,859 | — |
+| `end_to_end_workloads` | `write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 39,353 | **+494 (+1.27%; +4.94/frame)** |
+| `end_to_end_workloads` | `write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 39,363 | **+504 (+1.30%; +5.04/frame)** |
 
-The instruction result confirms the wall-clock mechanism: an installed policy
-has a real but small counter/decision cost, while the one mock checkpoint adds
-310 instructions to the 100-frame workload. The Gungraun output
-also contained machine-local prior baselines for older workloads; E3 uses only
-the same-run current counts above.
+The instruction result confirms the wall-clock mechanism: an installed
+`SyncEveryNFrames` policy has a small, predictable counter/decision cost
+(**7.02 instructions/frame** in `framing_only_workloads` and **4.94
+instructions/frame** in `end_to_end_workloads`), while executing the single mock
+checkpoint adds only **9–10 instructions** across the 100-frame workload.
 
 ## Conclusion
 
 The default writer remains a zero-sized, statically dispatched `NoSync`
-specialization. An installed non-triggering policy costs about 0.281 ns and
-30.1 instructions per frame in the mock-sink workloads and zero allocations;
-real durability latency is orders of magnitude larger and scales with
-checkpoint count. Every latency claim must name cadence, filesystem, device,
-OS, and sync mode.
+specialization. An installed non-triggering `SyncEveryNFrames` policy costs
+about 0.281 ns and **4.94–7.02 instructions per frame** in the mock-sink
+workloads and zero allocations; real durability latency is orders of magnitude
+larger and scales with checkpoint count. Every latency claim must name cadence,
+filesystem, device, OS, and sync mode.
 
-`SyncEveryInterval` was restored by owner direction after this run. Its
-per-accepted-frame monotonic clock check is deliberately opt-in and is not
-measured here. Applications may alternatively schedule manual syncs externally.
+`SyncEveryInterval` was restored by owner direction. Its per-accepted-frame
+monotonic clock check is deliberately opt-in and is not measured here.
+Applications may alternatively schedule manual syncs externally.
 
 ## Threats to validity
 

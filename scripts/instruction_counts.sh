@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pinned-environment instruction counts for four end-to-end workloads
-# (write/read × default/xxh64) via Gungraun.
+# Pinned-environment instruction counts for both end-to-end and framing-only
+# benchmark groups in `benches/instruction_count.rs` via Gungraun.
 #
 # Why: Criterion measures wall-clock, which on a workstation swings several
 # percent run-to-run (thermal state, background load) — we have measured ±16%
@@ -45,7 +45,7 @@ else
     # short-lived benchmark container therefore runs with seccomp unconfined.
     docker run --rm --security-opt seccomp=unconfined \
         -v "$PWD":/work -v flatstream-gungraun-target:/work/target \
-        -w /work rust:1.97.1-bookworm bash -c "
+        -w /work rust:1.99.0-bookworm bash -c "
         set -euo pipefail
         apt-get update -qq && apt-get install -y -qq valgrind >/dev/null
         cargo install -q --locked gungraun-runner --version $GUNGRAUN_VERSION

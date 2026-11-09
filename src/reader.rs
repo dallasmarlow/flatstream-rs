@@ -488,6 +488,7 @@ impl<R: Read, D: Deframer, M: ReaderMemoryBackend> StreamReader<R, D, M> {
     /// # Returns
     /// * `Ok(())` - All messages processed successfully
     /// * `Err(e)` - An error occurred during processing or reading
+    #[inline]
     pub fn process_all<F>(&mut self, mut processor: F) -> Result<()>
     where
         F: FnMut(&[u8]) -> Result<()>,
@@ -500,6 +501,7 @@ impl<R: Read, D: Deframer, M: ReaderMemoryBackend> StreamReader<R, D, M> {
     }
 
     /// Processes every frame with its exact wire receipt.
+    #[inline]
     pub fn process_all_with_receipt<F>(&mut self, mut processor: F) -> Result<()>
     where
         for<'p> F: FnMut(ReadFrame<'p>) -> Result<()>,
@@ -1007,6 +1009,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
     }
 
     /// Processes all messages in the slice using a closure.
+    #[inline]
     pub fn process_all<F>(&mut self, mut processor: F) -> Result<()>
     where
         F: FnMut(&'src [u8]) -> Result<()>,
@@ -1018,6 +1021,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
     }
 
     /// Processes every frame in the slice with its exact wire receipt.
+    #[inline]
     pub fn process_all_with_receipt<F>(&mut self, mut processor: F) -> Result<()>
     where
         F: FnMut(ReadFrame<'src>) -> Result<()>,

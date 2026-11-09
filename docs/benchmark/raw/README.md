@@ -68,13 +68,16 @@ same-revision recollection.
 | `e4_memory_writer.txt` | `FINDINGS_STATIC_MEMORY_POLICY.md` | complete |
 | `e4_memory_reader_recheck.txt` | `FINDINGS_STATIC_MEMORY_POLICY.md` | complete; required reader recheck |
 | `e4_memory_reclamation.txt` | `FINDINGS_STATIC_MEMORY_POLICY.md` | complete |
-| `e4_instruction_counts.txt` | `FINDINGS_STATIC_MEMORY_POLICY.md`, `FINDINGS_SYNC_POLICY.md` | complete; pinned Linux/Gungraun |
+| `e4_instruction_counts.txt` | `FINDINGS_STATIC_MEMORY_POLICY.md`, `FINDINGS_SYNC_POLICY.md` | historical pre-final-writer snapshot; refreshed by `a5_instruction_counts.txt` |
 | `e5_positioned_reads.txt` | `FINDINGS_POSITIONED_READS.md` | complete |
 | `e5_forward_position.txt` | `FINDINGS_POSITIONED_READS.md` | complete |
-| `a2_position_accounting.txt` | `FINDINGS_POSITION_ACCOUNTING.md` | complete; pinned Linux/Gungraun |
+| `a2_position_accounting.txt` | `FINDINGS_POSITION_ACCOUNTING.md` | historical pre-final-writer snapshot; refreshed by `a5_instruction_counts.txt` |
 | `a3_read_copy_default.txt` | `FINDINGS_READ_PATH_COPY.md` | complete; Apple M4 Pro |
 | `a3_read_copy_crc32.txt` | `FINDINGS_READ_PATH_COPY.md` | complete; Apple M4 Pro |
 | `a3_read_copy_crc32_recheck.txt` | `FINDINGS_READ_PATH_COPY.md` | complete; required CRC-32 256 KiB recheck |
+| `e5_read_path_copy_default.txt` | `FINDINGS_READ_PATH_COPY.md` | complete; E5 `SliceDeframer`/`SliceReader` default verification |
+| `e5_read_path_copy_crc32.txt` | `FINDINGS_READ_PATH_COPY.md` | complete; E5 `SliceDeframer`/`SliceReader` CRC-32 verification |
+| `a5_instruction_counts.txt` | `FINDINGS_POSITION_ACCOUNTING.md`, `FINDINGS_SYNC_POLICY.md`, `FINDINGS_STATIC_MEMORY_POLICY.md`, `FINDINGS_READ_PATH_COPY.md` | complete; pinned `rust:1.99.0-bookworm` Linux/Gungraun (`framing_only_workloads` + `end_to_end_workloads`) |
 | `b3_post_write_observer.txt` | `FINDINGS_POST_WRITE_OBSERVER.md` | historical pre-final-writer Criterion snapshot |
 | `b3_instruction_counts.txt` | `FINDINGS_POST_WRITE_OBSERVER.md` | historical pre-final-writer instruction snapshot |
 | `d_point_read_counted.txt` | `FINDINGS_POSITIONED_READS.md` | corrected counted point-read snapshot |

@@ -268,6 +268,31 @@ scripts/bench_isolated.sh e5_read_path_copy_crc32   read_path_copy 'crc32/'   --
 | crc32   | 64 KiB  | 7.07 µs    | 5.84 µs    | 5.87 µs    | 5.85 µs    | 865.98 ns  |
 | crc32   | 256 KiB | 27.78 µs   | 23.50 µs   | 23.45 µs   | 24.82 µs   | 4.28 µs    |
 
+### E5 Instruction-Count Verification (24 B Telemetry Frames, A5 Run)
+
+While payload copies at ≥ 4 KiB are memory-bandwidth-bound and evaluated via
+Criterion wall-clock medians above, the per-frame parser and reader loop
+overhead on small (24-byte) telemetry frames is characterized by Gungraun
+instruction counts in the A5 pinned run
+(`docs/benchmark/raw/a5_instruction_counts.txt`, `rustc 1.99.0 (b940084d7
+2026-09-28)`, LLVM `23.1.1`, `aarch64-unknown-linux-gnu` in
+`rust:1.99.0-bookworm`, `valgrind-3.19.0`, `gungraun-runner 0.19.4`):
+
+| Framing | Path (`framing_only_workloads`, 100 frames) | `Read` (`Deframer` / `StreamReader`) | Slice (`SliceDeframer` / `SliceReader`) | Δ (Slice vs `Read`) |
+|---|---|---:|---:|---:|
+| default | Direct deframer (`*_direct`) | 22,879 (228.79/frame) | 14,844 (148.44/frame) | **−8,035 (−80.35/frame, −35.1%)** |
+| default | Accounted reader (`*_accounted`) | 41,257 (412.57/frame) | 19,477 (194.77/frame) | **−21,780 (−217.80/frame, −52.8%)** |
+| default | Full receipt (`*_receipt`) | 41,564 (415.64/frame) | 19,782 (197.82/frame) | **−21,782 (−217.82/frame, −52.4%)** |
+| CRC-32 | Direct deframer (`*_crc32*_direct`) | 34,079 (340.79/frame) | 25,848 (258.48/frame) | **−8,231 (−82.31/frame, −24.2%)** |
+| CRC-32 | Accounted reader (`*_crc32*`) | 51,962 (519.62/frame) | 31,282 (312.82/frame) | **−20,680 (−206.80/frame, −39.8%)** |
+| CRC-32 | Full receipt (`*_crc32*_receipt`) | 52,064 (520.64/frame) | 31,587 (315.87/frame) | **−20,477 (−204.77/frame, −39.3%)** |
+
+On 24-byte frames, `SliceDeframer` saves ~80–82 instructions/frame over
+`Deframer::read_and_deframe` (avoiding `Cursor::read_exact` and scratch-buffer
+copying), and `SliceReader` saves ~205–218 instructions/frame over a pre-warmed
+`StreamReader` (replacing two `CountingReader` `Read` calls per frame with a
+single `pos: usize` slice advance).
+
 ### E5 Verification Takeaway
 
 1. **Zero abstraction penalty.** Both `SliceDeframer::deframe_slice` and the
