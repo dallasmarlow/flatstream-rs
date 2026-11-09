@@ -1140,12 +1140,14 @@ impl Manifest {
             .find(|entry| entry.segment_id == segment_id)
     }
 
-    /// Looks up a segment entry by its relative `file_name`.
+    /// Looks up a segment entry by its relative `file_name` (matched
+    /// ASCII-case-insensitively to match uniqueness enforcement on
+    /// case-insensitive filesystems).
     #[must_use]
     pub fn segment_by_file_name(&self, file_name: &str) -> Option<&SegmentEntry> {
         self.segments
             .iter()
-            .find(|entry| entry.file_name == file_name)
+            .find(|entry| entry.file_name.eq_ignore_ascii_case(file_name))
     }
 
     /// Iterates over all [`SegmentState::Active`] segment entries.
@@ -1944,6 +1946,11 @@ mod tests {
         // Duplicate segment_id and duplicate file_name (including case-insensitive collision)
         let mut dup = Manifest::new("app", FramingProfile::plain(), 1);
         dup.add_active_segment(0, "00000000.seg").unwrap();
+        assert_eq!(
+            dup.segment_by_file_name("00000000.SEG")
+                .map(|s| s.segment_id),
+            Some(0)
+        );
         assert!(dup.add_active_segment(0, "00000001.seg").is_err());
         assert!(dup.add_active_segment(1, "00000000.seg").is_err());
         assert!(dup.add_active_segment(1, "00000000.SEG").is_err());

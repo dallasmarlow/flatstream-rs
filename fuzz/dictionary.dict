@@ -28,20 +28,20 @@ len_default_max_plus_1="\x00\x00\x00\x80"
 len_u32_max="\xff\xff\xff\xff"
 
 # --- Known checksum bytes (little-endian) ------------------------------------
-# CRC-16/ARC for "", "abc", and "123456789"
+# CRC-16/XMODEM for "", "abc", and "123456789" (0x31C3)
 crc16_empty="\x00\x00"
 crc16_abc="\xd6\x9d"
 crc16_kat="\xc3\x31"
 
-# CRC-32/ISO-HDLC for "", "abc", and "123456789"
+# CRC-32/ISO-HDLC for "", "abc", and "123456789" (0xCBF43926)
 crc32_empty="\x00\x00\x00\x00"
 crc32_abc="\xc2\x41\x24\x35"
 crc32_kat="\x26\x39\xf4\xcb"
 
-# XXH3-64 for "", "abc", and "123456789"
+# XXH3-64 for "", "abc", and "123456789" (0x72DCB18B67A17DFF)
 xxh64_empty="\xc2\x94\xd3\x38\x05\x80\x06\x2d"
 xxh64_abc="\x50\x39\x2f\x89\x94\x5f\xaf\x78"
-xxh64_kat="\x6a\xf4\xee\xe9\x62\x8b\x2d\x9d"
+xxh64_kat="\xff\x7d\xa1\x67\x8b\xb1\xdc\x72"
 
 # --- Complete known-valid minimal frames -------------------------------------
 # DefaultFramer empty frame (len = 0)

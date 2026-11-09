@@ -94,10 +94,13 @@ fn extract_initial_frames_from_bin(path: &Path, max_frames: usize, max_bytes: us
     let mut frames = 0usize;
     while frames < max_frames && pos + 4 <= buf.len() {
         let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        if pos + 4 + len > buf.len() {
+        let Some(next_pos) = pos.checked_add(4).and_then(|p| p.checked_add(len)) else {
+            break;
+        };
+        if next_pos > buf.len() {
             break;
         }
-        pos += 4 + len;
+        pos = next_pos;
         frames += 1;
     }
     if pos > 0 {

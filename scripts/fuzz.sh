@@ -29,9 +29,11 @@ cd "$(dirname "$0")/.."
 
 SECONDS_PER_TARGET="${1:-300}"
 DICT_PATH="fuzz/dictionary.dict"
+SEEDED=0
 
 if command -v cargo >/dev/null 2>&1; then
     SEED_FUZZ_CORPUS=1 cargo test --locked --features all_checksums --test generate_corpus -- seed_fuzz_corpus
+    SEEDED=1
 fi
 
 if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q nightly; then
@@ -42,10 +44,12 @@ if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep
 else
     echo "no rustup nightly on this machine — running inside the nightly Linux container"
     docker run --rm \
-        -v "$PWD":/work -v flatstream-fuzz-target:/work/fuzz/target \
+        -v "$PWD":/work \
+        -v flatstream-fuzz-root-target:/work/target \
+        -v flatstream-fuzz-target:/work/fuzz/target \
         -w /work rustlang/rust:nightly bash -c "
         set -euo pipefail
-        if [ ! -d fuzz/corpus/deframe_fuzzer ] || [ ! -d fuzz/corpus/deframe_checksum_fuzzer ]; then
+        if [ $SEEDED -eq 0 ]; then
             SEED_FUZZ_CORPUS=1 cargo test --locked --features all_checksums --test generate_corpus -- seed_fuzz_corpus
         fi
         cargo install -q --locked cargo-fuzz
