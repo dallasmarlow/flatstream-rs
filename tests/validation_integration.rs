@@ -31,7 +31,7 @@ fn validating_deframer_rejects_structurally_invalid_payload_after_deframe() {
         .unwrap();
 
     let deframer = DefaultDeframer::new().with_validator(TableRootValidator::new());
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer);
     let err = reader.read_message().unwrap_err();
     match err.into_kind() {
         ErrorKind::ValidationFailed { validator, .. } => {
@@ -39,6 +39,19 @@ fn validating_deframer_rejects_structurally_invalid_payload_after_deframe() {
         }
         other => panic!("expected ValidationFailed, got {other:?}"),
     }
+    assert!(reader.is_poisoned());
+    assert_eq!(reader.bytes_consumed(), framed.len() as u64);
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    let slice_err = slice_reader.read_message().unwrap_err();
+    match slice_err.into_kind() {
+        ErrorKind::ValidationFailed { validator, .. } => {
+            assert_eq!(validator, "TableRootValidator")
+        }
+        other => panic!("expected ValidationFailed, got {other:?}"),
+    }
+    assert!(slice_reader.is_poisoned());
+    assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
 }
 
 #[test]
@@ -52,9 +65,13 @@ fn validating_deframer_accepts_valid() {
     }
 
     let deframer = DefaultDeframer::new().with_validator(TableRootValidator::new());
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer);
     let first = reader.read_message().unwrap();
     assert!(first.is_some());
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    let first_slice = slice_reader.read_message().unwrap();
+    assert_eq!(first_slice, Some(&buf[..]));
 }
 
 #[cfg(feature = "xxhash")]
@@ -75,12 +92,20 @@ fn validating_deframer_with_checksum_propagates_checksum_error() {
     }
 
     let deframer = ChecksumDeframer::new(XxHash64::new()).with_validator(TableRootValidator::new());
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer);
     let err = reader.read_message().unwrap_err();
     match err.into_kind() {
         ErrorKind::ChecksumMismatch { .. } => {}
         other => panic!("expected ChecksumMismatch, got {other:?}"),
     }
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    let slice_err = slice_reader.read_message().unwrap_err();
+    match slice_err.into_kind() {
+        ErrorKind::ChecksumMismatch { .. } => {}
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
+    assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
 }
 
 #[test]
@@ -96,9 +121,19 @@ fn fluent_api_compiles_and_runs() {
                 .add(SizeValidator::new(1, 1024 * 1024))
                 .add(TableRootValidator::new()),
         );
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer);
     // Use process_all to validate that the pipeline accepts the typed message
     reader.process_all(|_| Ok(())).unwrap();
+
+    let deframer = DefaultDeframer::new()
+        .with_max_frame_len(1024 * 1024)
+        .with_validator(
+            CompositeValidator::new()
+                .add(SizeValidator::new(1, 1024 * 1024))
+                .add(TableRootValidator::new()),
+        );
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    slice_reader.process_all(|_| Ok(())).unwrap();
 }
 
 #[test]
@@ -137,8 +172,11 @@ fn typed_validator_accepts_matching_root() {
     let deframer = DefaultDeframer::new().with_validator(validator);
     let mut framed = Vec::new();
     DefaultFramer.frame_and_write(&mut framed, &buf).unwrap();
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer.clone());
     assert!(reader.read_message().unwrap().is_some());
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    assert_eq!(slice_reader.read_message().unwrap(), Some(&buf[..]));
 }
 
 #[test]
@@ -164,9 +202,16 @@ fn typed_validator_rejects_wrong_type() {
     let deframer = DefaultDeframer::new().with_validator(validator);
     let mut framed = Vec::new();
     DefaultFramer.frame_and_write(&mut framed, &buf).unwrap();
-    let mut reader = StreamReader::new(Cursor::new(framed), deframer);
+    let mut reader = StreamReader::new(Cursor::new(&framed), deframer.clone());
     let err = reader.process_all(|_| Ok(())).unwrap_err();
     match err.into_kind() {
+        ErrorKind::ValidationFailed { validator, .. } => assert_eq!(validator, "TelemetryEvent"),
+        other => panic!("expected ValidationFailed, got {other:?}"),
+    }
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    let slice_err = slice_reader.process_all(|_| Ok(())).unwrap_err();
+    match slice_err.into_kind() {
         ErrorKind::ValidationFailed { validator, .. } => assert_eq!(validator, "TelemetryEvent"),
         other => panic!("expected ValidationFailed, got {other:?}"),
     }
@@ -188,10 +233,22 @@ fn process_all_and_messages_propagate_validation_failed() {
     assert!(matches!(err.kind(), ErrorKind::ValidationFailed { .. }));
 
     let mut reader = StreamReader::new(
-        Cursor::new(framed),
+        Cursor::new(&framed),
         DefaultDeframer::new().with_validator(TableRootValidator::new()),
     );
     let mut iter = reader.messages();
     let err = iter.next().unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::ValidationFailed { .. }));
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    let err = slice_reader.process_all(|_| Ok(())).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::ValidationFailed { .. }));
+
+    let mut slice_reader = SliceReader::new(
+        &framed,
+        DefaultDeframer::new().with_validator(TableRootValidator::new()),
+    );
+    let mut slice_iter = slice_reader.messages();
+    let err = slice_iter.next().unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::ValidationFailed { .. }));
 }

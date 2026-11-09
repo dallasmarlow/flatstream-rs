@@ -241,7 +241,7 @@ flatstream error remains the I/O error's inner payload in every case.
   - FlatStream already prefixes at the stream layer. Adding another 4-byte prefix inside the payload is redundant. Use `flatbuffers::root`/`root_with_opts` on the payload.
 
 - **Is this zero-copy?**
-  - For payload access, yes: the reader’s `process_all()`/`messages()` provide `&[u8]` borrowed from the internal buffer, and no intermediate copies are introduced by adapters. The `Read`-based source fills that buffer once per frame (see the scoping note in the TL;DR); a fully borrowed slice/mmap source path is planned.
+  - For `SliceReader<'src, D>` over an already-borrowed `&'src [u8]` wire buffer (such as an `mmap` or in-memory slice), yes: payload slices `&'src [u8]` are sub-sliced directly out of the source buffer with zero allocation and zero payload copy (note that `std::fs::read` + `SliceReader` still copies once during `fs::read`, and checksum verification still scans payload bytes). For `StreamReader<R, D>` over `std::io::Read`, `process_all()`/`messages()` provide `&[u8]` borrowed from a single reusable internal buffer with no intermediate adapter copies, while `Read::read_exact` copies each payload once from the reader into that buffer (see the scoping note in the TL;DR).
 
 - **How do I stop early?**
   - Use `messages()` and `break`, or return an `Err` from the `process_all` closure to halt. A lightweight “stop” enum could be added in the future.
@@ -1146,8 +1146,8 @@ syscall pressure, but it adds staging. The built-in framers already use vectored
 writes: isolated E1 runs improved every raw-File/TCP pair, while the
 CRC-32/64 B `BufWriter` pair repeatedly cost about 1.3 ns more and the other
 buffered arms were inconclusive. See
-`docs/benchmark/FINDINGS_VECTORED_FRAMING.md`; the planned slice/mmap reader
-avoids the `Read` path entirely.
+`docs/benchmark/FINDINGS_VECTORED_FRAMING.md`; when reading from an `mmap` or
+in-memory buffer, `SliceReader` avoids the `Read` path entirely.
 
 ```rust
 use std::fs::File;

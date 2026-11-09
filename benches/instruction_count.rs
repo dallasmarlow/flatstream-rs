@@ -2,8 +2,8 @@ use flatbuffers::FlatBufferBuilder;
 use flatstream::framing::{ChecksumDeframer, ChecksumFramer};
 use flatstream::{
     Crc32, DefaultDeframer, DefaultFramer, Deframer, Durable, Framer, MemoryPolicy,
-    ReclamationReason, StreamReader, StreamSerialize, StreamWriter, SyncEveryNFrames, SyncMode,
-    XxHash64,
+    ReclamationReason, SliceDeframer, SliceReader, StreamReader, StreamSerialize, StreamWriter,
+    SyncEveryNFrames, SyncMode, XxHash64,
 };
 use gungraun::{library_benchmark, library_benchmark_group, main};
 use std::hint::black_box;
@@ -508,6 +508,91 @@ fn read_crc32_receipt(data: Vec<u8>) -> usize {
     black_box((total, receipt_acc)).0
 }
 
+fn deframe_all_slice_direct<D: SliceDeframer>(data: &[u8], deframer: &D) -> usize {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    while let Some(range) = deframer.deframe_slice(data, &mut pos).unwrap() {
+        total = total.wrapping_add(consume_payload(&data[range]));
+    }
+    total
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = default_stream)]
+fn read_slice_direct(data: Vec<u8>) -> usize {
+    deframe_all_slice_direct(&data, &DefaultDeframer::new())
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = default_stream)]
+fn read_slice_accounted(data: Vec<u8>) -> usize {
+    let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+    let mut total = 0usize;
+    reader
+        .process_all(|payload| {
+            total = total.wrapping_add(consume_payload(payload));
+            Ok(())
+        })
+        .unwrap();
+    total
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = default_stream)]
+fn read_slice_receipt(data: Vec<u8>) -> usize {
+    let mut reader = SliceReader::new(&data, DefaultDeframer::new());
+    let mut total = 0usize;
+    let mut receipt_acc = 0u64;
+    reader
+        .process_all_with_receipt(|frame| {
+            total = total.wrapping_add(consume_payload(frame.payload));
+            receipt_acc = receipt_acc
+                .wrapping_add(frame.receipt.frame_start)
+                .wrapping_add(frame.receipt.wire_len);
+            Ok(())
+        })
+        .unwrap();
+    black_box((total, receipt_acc)).0
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = crc32_stream)]
+fn read_crc32_slice_direct(data: Vec<u8>) -> usize {
+    deframe_all_slice_direct(&data, &ChecksumDeframer::new(Crc32::new()))
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = crc32_stream)]
+fn read_crc32_slice_accounted(data: Vec<u8>) -> usize {
+    let mut reader = SliceReader::new(&data, ChecksumDeframer::new(Crc32::new()));
+    let mut total = 0usize;
+    reader
+        .process_all(|payload| {
+            total = total.wrapping_add(consume_payload(payload));
+            Ok(())
+        })
+        .unwrap();
+    total
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = crc32_stream)]
+fn read_crc32_slice_receipt(data: Vec<u8>) -> usize {
+    let mut reader = SliceReader::new(&data, ChecksumDeframer::new(Crc32::new()));
+    let mut total = 0usize;
+    let mut receipt_acc = 0u64;
+    reader
+        .process_all_with_receipt(|frame| {
+            total = total.wrapping_add(consume_payload(frame.payload));
+            receipt_acc = receipt_acc
+                .wrapping_add(frame.receipt.frame_start)
+                .wrapping_add(frame.receipt.wire_len);
+            Ok(())
+        })
+        .unwrap();
+    black_box((total, receipt_acc)).0
+}
+
 library_benchmark_group!(
     name = end_to_end_workloads;
     benchmarks =
@@ -531,7 +616,14 @@ library_benchmark_group!(
         read_receipt,
         read_crc32_direct,
         read_crc32,
-        read_crc32_receipt
+        read_crc32_receipt,
+        // E5 borrowed-slice reader position-accounting isolation (default + CRC-32)
+        read_slice_direct,
+        read_slice_accounted,
+        read_slice_receipt,
+        read_crc32_slice_direct,
+        read_crc32_slice_accounted,
+        read_crc32_slice_receipt
 );
 
 main!(library_benchmark_groups = end_to_end_workloads);

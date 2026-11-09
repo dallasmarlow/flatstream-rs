@@ -8,7 +8,7 @@
 //! caller-scratch `read_frame_at` for allocation-free steady-state lookup.
 
 use flatstream::{
-    read_frame_at, DefaultDeframer, DefaultFramer, FrameReceipt, Result, StreamWriter,
+    read_frame_at, DefaultDeframer, DefaultFramer, FrameReceipt, Result, SliceReader, StreamWriter,
 };
 use std::io::Cursor;
 
@@ -88,6 +88,17 @@ fn main() -> Result<()> {
             .find(|(id, _)| *id == wanted)
             .unwrap();
         assert_eq!(text, expected);
+
+        // Zero-copy indexed lookup when the wire buffer is already in memory (or mmap):
+        let offset = entry.receipt.frame_start as usize;
+        let mut slice_reader = SliceReader::new(&wire[offset..], DefaultDeframer::new())
+            .with_start_offset(entry.receipt.frame_start)?;
+        let slice_frame = slice_reader
+            .read_message_with_receipt()?
+            .expect("a frame begins at the indexed offset");
+        assert_eq!(slice_frame.receipt, entry.receipt);
+        assert_eq!(slice_frame.payload, frame.payload);
+
         println!(
             "[fetch] id {wanted} @ offset {} -> {text:?}",
             entry.receipt.frame_start

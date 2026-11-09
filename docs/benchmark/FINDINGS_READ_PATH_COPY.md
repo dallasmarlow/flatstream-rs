@@ -235,4 +235,50 @@ not a fresh estimate, wherever that future work is scoped.
   memory bandwidth and will not transfer to other hardware; only the *fractions*
   and their trend across sizes are the portable conclusions.
 
+## E5 Follow-Up Verification: Real `SliceDeframer` and `SliceReader`
+
+After implementing `SliceDeframer` and `SliceReader` (`src/framing.rs`, `src/reader.rs`),
+`benches/read_path_copy.rs` was expanded to measure the real implementation
+(`deframe_slice` and `slice_reader` arms) in the same isolated group alongside
+`read_copy`, the A3 hand-written `borrow_slice` model, and `memcpy_only`.
+
+### E5 Environment & Steps
+
+- rustc: `rustc 1.99.0 (b940084d7 2026-09-28) (Homebrew)`
+- OS / arch: `Darwin 25.6.0 arm64` (macOS)
+- CPU: Apple M4 Pro
+- Raw snapshots: `docs/benchmark/raw/e5_read_path_copy_default.txt`,
+  `docs/benchmark/raw/e5_read_path_copy_crc32.txt`
+
+```bash
+scripts/bench_isolated.sh e5_read_path_copy_default read_path_copy 'default/' -- --features crc32
+scripts/bench_isolated.sh e5_read_path_copy_crc32   read_path_copy 'crc32/'   -- --features crc32
+```
+
+### E5 Per-Frame Medians (Same-Run Paired Arms)
+
+| Framing | Size | `read_copy` | `borrow_slice` (model) | `deframe_slice` | `slice_reader` | `memcpy_only` |
+|---------|------|-------------|------------------------|-----------------|----------------|---------------|
+| default | 64 B    | 2.12 ns    | 0.71 ns    | 0.63 ns    | 0.78 ns    | 1.89 ns    |
+| default | 4 KiB   | 64.68 ns   | 3.78 ns    | 4.01 ns    | 3.59 ns    | 68.24 ns   |
+| default | 64 KiB  | 881.42 ns  | 7.54 ns    | 7.86 ns    | 6.88 ns    | 885.04 ns  |
+| default | 256 KiB | 3.64 µs    | 6.86 ns    | 6.25 ns    | 6.29 ns    | 3.65 µs    |
+| crc32   | 64 B    | 6.93 ns    | 3.71 ns    | 3.67 ns    | 3.78 ns    | 1.89 ns    |
+| crc32   | 4 KiB   | 411.46 ns  | 352.21 ns  | 352.07 ns  | 351.50 ns  | 64.96 ns   |
+| crc32   | 64 KiB  | 7.07 µs    | 5.84 µs    | 5.87 µs    | 5.85 µs    | 865.98 ns  |
+| crc32   | 256 KiB | 27.78 µs   | 23.50 µs   | 23.45 µs   | 24.82 µs   | 4.28 µs    |
+
+### E5 Verification Takeaway
+
+1. **Zero abstraction penalty.** Both `SliceDeframer::deframe_slice` and the
+   full `SliceReader::process_all` loop (including `u64` stream-offset
+   accounting, fail-stop checks, and slice-range bounds guards) track the
+   hand-written `borrow_slice` model within ~6% at ≥ 4 KiB (with `slice_reader`
+   at +5.8% on the 256 KiB CRC-32 point) and within 0.15 ns (+10%) at 64 B.
+2. **Confirmed A3 payoff.** On un-checksummed frames ≥ 4 KiB, `SliceReader`
+   eliminates ~94–99.8% of in-memory read time (`64.68 ns → 3.59 ns` at 4 KiB;
+   `3.64 µs → 6.29 ns` at 256 KiB). On CRC-32 frames ≥ 4 KiB, `SliceReader`
+   reclaims the `memcpy` share (~14–17% at 4–64 KiB) while CRC verification
+   continues to dominate total read time, confirming the A3 prediction.
+
 [`Read`]: https://doc.rust-lang.org/std/io/trait.Read.html

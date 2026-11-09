@@ -12,21 +12,22 @@
 //! source could reclaim: the copy's share of read time, across frame sizes and
 //! for default and CRC-32 framing.
 //!
-//! # Design: an A/B against a model of the future borrowed source
+//! # Design: an A/B against both the A3 hand-written model and the real E5 `SliceReader`
 //!
 //! The copy lives inside `read_payload` (`src/framing.rs`): a single
 //! `read_exact(&mut buffer[..len])`. It cannot be removed through the `Read`
-//! trait — a borrowed-slice source is a *different* API that hands out
-//! `&source[..]` instead of filling a buffer — so this bench compares the real
-//! read against a hand-written model of that not-yet-built API. Three arms per
-//! (framing, size), all over an identical in-memory wire and reading identical
-//! payload bytes:
+//! trait — a borrowed-slice source is a *different* API (`SliceDeframer` /
+//! `SliceReader`) that hands out `&source[..]` instead of filling a buffer.
+//! Five arms per (framing, size), all over an identical in-memory wire and
+//! reading identical payload bytes:
 //!
 //! | Arm | Does | Copies payload? |
 //! |-----|------|-----------------|
-//! | `read_copy`    | the real `Deframer::read_and_deframe` into a reused buffer | **yes** — the memcpy under test |
-//! | `borrow_slice` | identical header parse + (CRC verify), then borrows `&wire[..]` | no |
-//! | `memcpy_only`  | cross-check: raw `copy_from_slice` of the payload bytes only | yes |
+//! | `read_copy`     | the real `Deframer::read_and_deframe` into a reused buffer | **yes** — the memcpy under test |
+//! | `borrow_slice`  | A3 hand-written model: header parse + (CRC verify), then borrows `&wire[..]` | no |
+//! | `deframe_slice` | E5 real `SliceDeframer::deframe_slice` loop | no |
+//! | `slice_reader`  | E5 real `SliceReader::process_all` loop (with offset accounting + fail-stop) | no |
+//! | `memcpy_only`   | cross-check: raw `copy_from_slice` of the payload bytes only | yes |
 //!
 //! The copy's per-frame cost is `read_copy − borrow_slice`; its fraction of read
 //! time is `(read_copy − borrow_slice) / read_copy`. The `borrow_slice` arm does
@@ -66,7 +67,7 @@ use criterion::{
 use flatstream::checksum::Checksum;
 use flatstream::{
     ChecksumDeframer, ChecksumFramer, Crc32, DefaultDeframer, DefaultFramer, Deframer, Framer,
-    NoChecksum,
+    NoChecksum, SliceDeframer, SliceReader,
 };
 
 /// Payload sizes: 64 B (single terminal line), 4 KiB (screen repaint — the
@@ -125,7 +126,7 @@ fn bench_framing<F, D, C>(
     checksum: C,
 ) where
     F: Framer,
-    D: Deframer,
+    D: Deframer + SliceDeframer + Copy,
     C: Checksum + Copy,
 {
     // Header width on the wire: 4-byte length prefix plus the checksum field.
@@ -156,7 +157,7 @@ fn bench_framing<F, D, C>(
             });
         });
 
-        // --- borrow_slice: model of the future borrowed-slice/mmap source. Same
+        // --- borrow_slice: A3 hand-written model of borrowed-slice parsing. Same
         // header parse and (for CRC-32) the same payload-covering verify, but the
         // payload is handed out as a borrow of the wire — no copy into a buffer.
         group.bench_function(id("borrow_slice"), |b| {
@@ -173,6 +174,38 @@ fn bench_framing<F, D, C>(
                     pos += header_len + len;
                     n += 1;
                 }
+                black_box(n)
+            });
+        });
+
+        // --- deframe_slice: the real E5 `SliceDeframer::deframe_slice` loop.
+        group.bench_function(id("deframe_slice"), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut pos = 0usize;
+                let mut n = 0usize;
+                while let Some(range) = deframer.deframe_slice(wire, &mut pos).unwrap() {
+                    black_box(&wire[range]);
+                    n += 1;
+                }
+                black_box(n)
+            });
+        });
+
+        // --- slice_reader: the real E5 `SliceReader::process_all` loop (including
+        // stream-offset accounting, fail-stop checks, and bounds checks).
+        group.bench_function(id("slice_reader"), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut reader = SliceReader::new(wire, deframer);
+                let mut n = 0usize;
+                reader
+                    .process_all(|payload| {
+                        black_box(payload);
+                        n += 1;
+                        Ok(())
+                    })
+                    .unwrap();
                 black_box(n)
             });
         });

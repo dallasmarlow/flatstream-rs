@@ -1,5 +1,9 @@
 use flatbuffers::FlatBufferBuilder;
-use flatstream::{TableRootValidator, Validator};
+use flatstream::{
+    DefaultDeframer, DefaultFramer, DeframerExt, Framer, SliceReader, StreamReader,
+    TableRootValidator, Validator,
+};
+use std::io::Cursor;
 
 fn build_nested_empty_tables_bytes(depth: usize) -> Vec<u8> {
     assert!(depth >= 1, "depth must be >= 1");
@@ -40,4 +44,14 @@ fn table_root_validator_does_not_traverse_children_under_low_limits() {
     let buf = build_nested_empty_tables_bytes(32);
     let v = TableRootValidator::with_limits(2, 2);
     assert!(v.validate(&buf).is_ok());
+
+    let mut framed = Vec::new();
+    DefaultFramer.frame_and_write(&mut framed, &buf).unwrap();
+    let deframer = DefaultDeframer::new().with_validator(v);
+
+    let mut stream_reader = StreamReader::new(Cursor::new(&framed), deframer);
+    assert_eq!(stream_reader.read_message().unwrap(), Some(&buf[..]));
+
+    let mut slice_reader = SliceReader::new(&framed, deframer);
+    assert_eq!(slice_reader.read_message().unwrap(), Some(&buf[..]));
 }

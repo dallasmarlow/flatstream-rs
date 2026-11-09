@@ -15,7 +15,7 @@
 //!
 //! * **Composable Architecture**: Separate traits for serialization, framing, and checksums
 //! * **Flexible Framing**: Choose between simple length-prefixed or checksum-protected framing
-//! * **Borrowed Payload Access**: Direct `&[u8]` access through the Processor API
+//! * **Borrowed Payload Access**: Direct `&[u8]` access through `StreamReader` (buffer-reusing over `Read`) and `SliceReader` (zero-copy `&'src [u8]` sub-slicing over borrowed wire slices such as `mmap` or in-memory buffers)
 //! * **Memory Efficient**: Reusable buffers and minimal allocations
 //! * **Type Safe**: Generic over I/O types and framing strategies
 //! * **Journal Recovery**: Strict torn-tail detection with exact truncation offsets
@@ -76,11 +76,11 @@
 //!
 //! ## Architecture
 //!
-//! The library is built around three core traits:
+//! The library is built around composable traits:
 //!
-//! * **`StreamSerialize`**: User types implement this to define how they serialize to FlatBuffers
+//! * **`StreamSerialize` / `StreamDeserialize`**: User types implement these to define how they serialize to and deserialize from FlatBuffers payloads
 //! * **`Framer`**: Defines how messages are framed in the byte stream (e.g., with/without checksums)
-//! * **`Deframer`**: Defines how messages are parsed from the byte stream
+//! * **`Deframer` / `SliceDeframer`**: Define how messages are parsed from `std::io::Read` sources (`StreamReader`) or directly from borrowed `&[u8]` wire slices (`SliceReader`)
 //!
 //! This separation allows for maximum flexibility and composability.
 //!

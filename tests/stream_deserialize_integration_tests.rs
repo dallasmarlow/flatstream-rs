@@ -306,3 +306,158 @@ fn slice_reader_process_typed_unchecked_skips_verification() {
     }
     assert_eq!(roots, vec!["message 0", "message 1", "message 2"]);
 }
+
+#[allow(
+    dead_code,
+    unused_imports,
+    clippy::all,
+    non_snake_case,
+    non_camel_case_types,
+    mismatched_lifetime_syntaxes
+)]
+#[path = "../examples/generated/telemetry_generated.rs"]
+mod telemetry_generated;
+
+use telemetry_generated::telemetry::{
+    finish_telemetry_event_buffer, root_as_telemetry_event, TelemetryEvent, TelemetryEventArgs,
+};
+
+struct TelemetryMessage;
+
+impl<'a> StreamDeserialize<'a> for TelemetryMessage {
+    type Root = TelemetryEvent<'a>;
+
+    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
+        root_as_telemetry_event(payload).map_err(Error::from)
+    }
+}
+
+impl<'a> StreamDeserialize<'a> for TelemetryEvent<'a> {
+    type Root = TelemetryEvent<'a>;
+
+    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
+        root_as_telemetry_event(payload).map_err(Error::from)
+    }
+}
+
+fn build_telemetry_stream(count: usize) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let mut writer = StreamWriter::new(Cursor::new(&mut wire), DefaultFramer);
+    let mut builder = FlatBufferBuilder::new();
+    for i in 0..count {
+        builder.reset();
+        let msg = builder.create_string(&format!("event-{i}"));
+        let event = TelemetryEvent::create(
+            &mut builder,
+            &TelemetryEventArgs {
+                message: Some(msg),
+                timestamp: (1000 + i) as u64,
+            },
+        );
+        finish_telemetry_event_buffer(&mut builder, event);
+        writer.write_finished(&mut builder).unwrap();
+    }
+    wire
+}
+
+#[test]
+fn flatc_generated_table_typed_reading_across_stream_and_slice_readers() {
+    let wire = build_telemetry_stream(3);
+
+    // 1. StreamReader with lifetime-generic TelemetryMessage adapter
+    let mut s_reader = StreamReader::new(Cursor::new(&wire), DefaultDeframer::new());
+    let mut seen = Vec::new();
+    s_reader
+        .process_typed::<TelemetryMessage, _>(|ev| {
+            seen.push((ev.message().unwrap().to_string(), ev.timestamp()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            ("event-0".to_string(), 1000),
+            ("event-1".to_string(), 1001),
+            ("event-2".to_string(), 1002),
+        ]
+    );
+
+    // 2. SliceReader with both lifetime-generic TelemetryMessage AND 'src-bound TelemetryEvent<'src>
+    //    Retaining generated table roots across frames and after SliceReader is dropped.
+    let retained_events: Vec<TelemetryEvent<'_>> = {
+        let mut b_reader = SliceReader::new(&wire, DefaultDeframer::new());
+        let mut events = Vec::new();
+        b_reader
+            .process_typed::<TelemetryEvent<'_>, _>(|ev| {
+                events.push(ev);
+                Ok(())
+            })
+            .unwrap();
+        events
+    };
+    assert_eq!(retained_events.len(), 3);
+    assert_eq!(retained_events[0].message(), Some("event-0"));
+    assert_eq!(retained_events[1].timestamp(), 1001);
+    assert_eq!(retained_events[2].message(), Some("event-2"));
+
+    // 3. SliceReader typed_messages and process_typed_with_payload on generated table
+    let mut b_reader = SliceReader::new(&wire, DefaultDeframer::new());
+    let mut it = b_reader.typed_messages::<TelemetryMessage>();
+    let mut count = 0usize;
+    while let Some(ev) = it.next().unwrap() {
+        assert_eq!(ev.timestamp(), (1000 + count) as u64);
+        count += 1;
+    }
+    assert_eq!(count, 3);
+
+    let mut b_reader = SliceReader::new(&wire, DefaultDeframer::new());
+    let mut with_payload_count = 0usize;
+    b_reader
+        .process_typed_with_payload::<TelemetryEvent<'_>, _>(|ev, payload| {
+            let reparsed = root_as_telemetry_event(payload).unwrap();
+            assert_eq!(ev.message(), reparsed.message());
+            assert_eq!(ev.timestamp(), reparsed.timestamp());
+            with_payload_count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(with_payload_count, 3);
+}
+
+#[cfg(feature = "unsafe_typed")]
+#[test]
+fn flatc_generated_table_unchecked_typed_reading_stream_and_slice_readers() {
+    let wire = build_telemetry_stream(3);
+
+    let mut s_reader = StreamReader::new(Cursor::new(&wire), DefaultDeframer::new());
+    let mut s_timestamps = Vec::new();
+    // SAFETY: `build_telemetry_stream` builds valid `TelemetryEvent` FlatBuffer tables.
+    unsafe {
+        s_reader
+            .process_typed_unchecked::<TelemetryMessage, _>(|ev| {
+                s_timestamps.push(ev.timestamp());
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(s_timestamps, vec![1000, 1001, 1002]);
+
+    let retained: Vec<TelemetryEvent<'_>> = {
+        let mut b_reader = SliceReader::new(&wire, DefaultDeframer::new());
+        let mut out = Vec::new();
+        // SAFETY: `build_telemetry_stream` builds valid `TelemetryEvent` FlatBuffer tables.
+        unsafe {
+            b_reader
+                .process_typed_unchecked::<TelemetryEvent<'_>, _>(|ev| {
+                    out.push(ev);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        out
+    };
+    assert_eq!(retained.len(), 3);
+    assert_eq!(retained[0].message(), Some("event-0"));
+    assert_eq!(retained[1].message(), Some("event-1"));
+    assert_eq!(retained[2].message(), Some("event-2"));
+}

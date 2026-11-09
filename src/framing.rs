@@ -442,6 +442,13 @@ impl DefaultDeframer {
         self.max_frame_len = max;
         self
     }
+
+    #[inline(always)]
+    fn parse_header(&self, header: &[u8]) -> Result<usize> {
+        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        Ok(payload_len)
+    }
 }
 
 impl Default for DefaultDeframer {
@@ -451,6 +458,21 @@ impl Default for DefaultDeframer {
 }
 
 impl Deframer for DefaultDeframer {
+    #[inline]
+    fn read_and_deframe<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let mut header = [0u8; 4];
+        let Some(()) = read_header(reader, &mut header)? else {
+            return Ok(None);
+        };
+        let payload_len = self.parse_header(&header)?;
+        read_payload(reader, buffer, payload_len)?;
+        Ok(Some(payload_len))
+    }
+
     #[inline]
     fn read_after_length<R: Read>(
         &self,
@@ -470,8 +492,7 @@ impl SliceDeframer for DefaultDeframer {
         let Some(header) = read_slice_header(src, pos, 4)? else {
             return Ok(None);
         };
-        let payload_len = u32::from_le_bytes(header.try_into().unwrap()) as usize;
-        check_frame_len(payload_len, self.max_frame_len)?;
+        let payload_len = self.parse_header(header)?;
         let range = read_slice_payload(src, pos, payload_len)?;
         Ok(Some(range))
     }
@@ -513,6 +534,14 @@ impl<C: Checksum> ChecksumDeframer<C> {
         self.max_frame_len = max;
         self
     }
+
+    #[inline(always)]
+    fn parse_header(&self, header: &[u8]) -> Result<(usize, u64)> {
+        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        let expected = self.checksum_alg.read_bytes(&header[4..4 + C::SIZE]);
+        Ok((payload_len, expected))
+    }
 }
 
 impl<C: Checksum> Deframer for ChecksumDeframer<C> {
@@ -528,13 +557,10 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
         // could not tell those apart (spec §6). `C::SIZE` keeps the header
         // length statically known, so the reads compile to plain loads.
         let mut header = [0u8; 12];
-        match read_header(reader, &mut header[..4 + C::SIZE])? {
-            Some(()) => {}
-            None => return Ok(None),
-        }
-        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        check_frame_len(payload_len, self.max_frame_len)?;
-        let expected = self.checksum_alg.read_bytes(&header[4..4 + C::SIZE]);
+        let Some(()) = read_header(reader, &mut header[..4 + C::SIZE])? else {
+            return Ok(None);
+        };
+        let (payload_len, expected) = self.parse_header(&header[..4 + C::SIZE])?;
 
         read_payload(reader, buffer, payload_len)?;
         self.checksum_alg.verify(expected, &buffer[..payload_len])?;
@@ -570,13 +596,10 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
 impl<C: Checksum> SliceDeframer for ChecksumDeframer<C> {
     #[inline]
     fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
-        let header_len = 4 + C::SIZE;
-        let Some(header) = read_slice_header(src, pos, header_len)? else {
+        let Some(header) = read_slice_header(src, pos, 4 + C::SIZE)? else {
             return Ok(None);
         };
-        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        check_frame_len(payload_len, self.max_frame_len)?;
-        let expected = self.checksum_alg.read_bytes(&header[4..header_len]);
+        let (payload_len, expected) = self.parse_header(header)?;
 
         let range = read_slice_payload(src, pos, payload_len)?;
         self.checksum_alg.verify(expected, &src[range.clone()])?;
@@ -1234,37 +1257,43 @@ mod strategy_trait_tests {
     /// pointer here; capturing closures usually are not `Copy`.)
     #[test]
     fn strategy_types_are_debug_clone_copy() {
-        fn assert_common<T: std::fmt::Debug + Clone + Copy>(_: &T) {}
+        fn assert_framer<T: Framer + std::fmt::Debug + Clone + Copy>(_: &T) {}
+        fn assert_deframer<
+            T: Deframer + SliceDeframer + RetrySafeDeframer + std::fmt::Debug + Clone + Copy,
+        >(
+            _: &T,
+        ) {
+        }
         fn observe(_: &[u8]) {}
 
-        assert_common(&DefaultFramer);
-        assert_common(&DefaultDeframer::new().with_max_frame_len(1024));
-        assert_common(&BoundedFramer::new(DefaultFramer, 1024));
-        assert_common(&ValidatingFramer::new(DefaultFramer, NoValidator));
-        assert_common(&ValidatingDeframer::new(
+        assert_framer(&DefaultFramer);
+        assert_deframer(&DefaultDeframer::new().with_max_frame_len(1024));
+        assert_framer(&BoundedFramer::new(DefaultFramer, 1024));
+        assert_framer(&ValidatingFramer::new(DefaultFramer, NoValidator));
+        assert_deframer(&ValidatingDeframer::new(
             DefaultDeframer::new(),
             NoValidator,
         ));
-        assert_common(&ObserverFramer::new(DefaultFramer, observe as fn(&[u8])));
-        assert_common(&ObserverDeframer::new(
+        assert_framer(&ObserverFramer::new(DefaultFramer, observe as fn(&[u8])));
+        assert_deframer(&ObserverDeframer::new(
             DefaultDeframer::new(),
             observe as fn(&[u8]),
         ));
 
         #[cfg(feature = "xxhash")]
         {
-            assert_common(&ChecksumFramer::new(crate::XxHash64::new()));
-            assert_common(&ChecksumDeframer::new(crate::XxHash64::new()));
+            assert_framer(&ChecksumFramer::new(crate::XxHash64::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::XxHash64::new()));
         }
         #[cfg(feature = "crc32")]
         {
-            assert_common(&ChecksumFramer::new(crate::Crc32::new()));
-            assert_common(&ChecksumDeframer::new(crate::Crc32::new()));
+            assert_framer(&ChecksumFramer::new(crate::Crc32::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::Crc32::new()));
         }
         #[cfg(feature = "crc16")]
         {
-            assert_common(&ChecksumFramer::new(crate::Crc16::new()));
-            assert_common(&ChecksumDeframer::new(crate::Crc16::new()));
+            assert_framer(&ChecksumFramer::new(crate::Crc16::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::Crc16::new()));
         }
     }
 }

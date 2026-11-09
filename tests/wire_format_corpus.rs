@@ -60,7 +60,11 @@ fn payloads() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn assert_golden<F: Framer, D: Deframer>(prefix: &str, framer: &F, make_deframer: impl Fn() -> D) {
+fn assert_golden<F: Framer, D: Deframer + SliceDeframer>(
+    prefix: &str,
+    framer: &F,
+    make_deframer: impl Fn() -> D,
+) {
     for (label, payload) in payloads() {
         let bytes = golden(&format!("tests/corpus/{prefix}_{label}.hex"));
 
@@ -69,11 +73,31 @@ fn assert_golden<F: Framer, D: Deframer>(prefix: &str, framer: &F, make_deframer
         framer.frame_and_write(&mut reframed, &payload).unwrap();
         assert_eq!(bytes, reframed, "wire format drift for {prefix}/{label}");
 
-        // The committed bytes still roundtrip through today's reader.
+        // The committed bytes still roundtrip through both StreamReader and SliceReader.
         let mut reader = StreamReader::new(Cursor::new(&bytes), make_deframer());
-        let got = reader.read_message().unwrap().expect("one frame");
-        assert_eq!(got, &payload[..], "payload drift for {prefix}/{label}");
+        let mut slice_reader = SliceReader::new(&bytes, make_deframer());
+        let s_frame = reader
+            .read_message_with_receipt()
+            .unwrap()
+            .expect("one frame");
+        let b_frame = slice_reader
+            .read_message_with_receipt()
+            .unwrap()
+            .expect("one frame");
+        assert_eq!(
+            s_frame.payload,
+            &payload[..],
+            "payload drift for {prefix}/{label}"
+        );
+        assert_eq!(
+            b_frame.payload,
+            &payload[..],
+            "slice payload drift for {prefix}/{label}"
+        );
+        assert_eq!(s_frame.receipt, b_frame.receipt);
         assert!(reader.read_message().unwrap().is_none());
+        assert!(slice_reader.read_message().unwrap().is_none());
+        assert_eq!(reader.bytes_consumed(), slice_reader.bytes_consumed());
     }
 }
 
@@ -85,9 +109,16 @@ fn assert_cross_strategy_misframe(prefix: &str) {
     let bytes = golden(&format!("tests/corpus/{prefix}_medium.hex"));
     let (_, payload) = payloads().pop().expect("medium is last");
     let mut r = StreamReader::new(Cursor::new(&bytes), DefaultDeframer::new());
+    let mut sr = SliceReader::new(&bytes, DefaultDeframer::new());
     let got = r.read_message().unwrap().expect("mis-framed but parseable");
+    let got_slice = sr
+        .read_message()
+        .unwrap()
+        .expect("mis-framed but parseable");
     assert_eq!(got.len(), payload.len(), "length field is honored");
+    assert_eq!(got, got_slice, "StreamReader and SliceReader must agree");
     assert_ne!(got, &payload[..], "bytes are silently wrong for {prefix}");
+    assert_eq!(r.bytes_consumed(), sr.bytes_consumed());
 }
 
 #[test]

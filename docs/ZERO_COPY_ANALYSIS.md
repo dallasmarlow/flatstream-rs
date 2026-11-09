@@ -7,7 +7,9 @@
 > policy/validator exceptions. The authoritative current contract is the README
 > TL;DR scoping note: generic `Read` copies each frame
 > once into a reusable buffer, warmed processing adds no second payload copy or
-> allocation, and true borrowed-source reading is a planned slice/mmap path.
+> allocation, and true borrowed-source reading over an already-borrowed
+> `&'src [u8]` slice (such as an `mmap`) is provided by `SliceReader<'src, D>`
+> / `SliceDeframer` (see `docs/benchmark/FINDINGS_READ_PATH_COPY.md`).
 
 ## Overview
 

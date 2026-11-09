@@ -35,7 +35,7 @@
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
     read_frame_at, DefaultDeframer, DefaultFramer, Deframer, Error, ErrorKind, FrameReceipt,
-    Result, RetrySafeDeframer, SizeThresholdPolicy, StreamReader, StreamWriter,
+    Result, RetrySafeDeframer, SizeThresholdPolicy, SliceReader, StreamReader, StreamWriter,
 };
 use std::io::{self, Cursor, IoSliceMut, Read};
 
@@ -194,6 +194,26 @@ fn bytes_consumed_before_a_torn_tail_are_retained() {
         .expect_err("a sequential reader must not continue from the middle of a frame");
     assert!(matches!(poisoned.kind(), ErrorKind::Poisoned));
     assert_eq!(reader.bytes_consumed(), trunc_len as u64);
+
+    // SliceReader must match StreamReader byte-for-byte on torn-tail accounting and poisoning.
+    let mut slice_reader = SliceReader::new(&wire[..trunc_len], DefaultDeframer::new());
+    let first_slice = slice_reader.read_message_with_receipt().unwrap().unwrap();
+    assert_eq!(first_slice.receipt, receipts[0]);
+    assert_eq!(slice_reader.bytes_consumed(), boundary);
+    assert!(!slice_reader.is_poisoned());
+
+    let slice_err = slice_reader
+        .read_message()
+        .expect_err("a mid-frame truncation must surface as an error on SliceReader");
+    assert!(matches!(slice_err.kind(), ErrorKind::UnexpectedEof));
+    assert!(slice_reader.is_poisoned());
+    assert_eq!(slice_reader.bytes_consumed(), trunc_len as u64);
+
+    let slice_poisoned = slice_reader
+        .read_message()
+        .expect_err("a poisoned SliceReader must reject subsequent reads");
+    assert!(matches!(slice_poisoned.kind(), ErrorKind::Poisoned));
+    assert_eq!(slice_reader.bytes_consumed(), trunc_len as u64);
 }
 
 // --- (c) A device error counts only the bytes actually returned. ---

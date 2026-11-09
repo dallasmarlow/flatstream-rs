@@ -343,6 +343,25 @@ pub struct StreamReader<R: Read, D: Deframer, M = NoMemoryPolicy> {
     poisoned: bool,
 }
 
+impl<R, D, M> std::fmt::Debug for StreamReader<R, D, M>
+where
+    R: Read,
+    D: Deframer + std::fmt::Debug,
+    M: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamReader")
+            .field("buffer_len", &self.buffer.len())
+            .field("buffer_capacity", &self.buffer.capacity())
+            .field("position", &self.reader.count)
+            .field("position_overflowed", &self.reader.position_overflowed)
+            .field("poisoned", &self.poisoned)
+            .field("deframer", &self.deframer)
+            .field("memory", &self.memory)
+            .finish()
+    }
+}
+
 impl<R: Read, D: Deframer> StreamReader<R, D, NoMemoryPolicy> {
     /// Creates a new `StreamReader` with the given reader and deframing strategy.
     pub fn new(reader: R, deframer: D) -> Self {
@@ -682,6 +701,19 @@ pub struct Messages<'a, R: Read, D: Deframer, M = NoMemoryPolicy> {
     reader: &'a mut StreamReader<R, D, M>,
 }
 
+impl<'a, R, D, M> std::fmt::Debug for Messages<'a, R, D, M>
+where
+    R: Read,
+    D: Deframer + std::fmt::Debug,
+    M: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Messages")
+            .field("reader", &self.reader)
+            .finish()
+    }
+}
+
 impl<'a, R: Read, D: Deframer, M: ReaderMemoryBackend> Messages<'a, R, D, M> {
     /// Returns the next message in the stream.
     ///
@@ -714,6 +746,20 @@ where
 {
     reader: &'a mut StreamReader<R, D, M>,
     _phantom: PhantomData<T>,
+}
+
+impl<'a, R, D, T, M> std::fmt::Debug for TypedMessages<'a, R, D, T, M>
+where
+    R: Read,
+    D: Deframer + std::fmt::Debug,
+    for<'p> T: StreamDeserialize<'p>,
+    M: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedMessages")
+            .field("reader", &self.reader)
+            .finish()
+    }
 }
 
 impl<'a, R: Read, D: Deframer, T, M: ReaderMemoryBackend> TypedMessages<'a, R, D, T, M>
@@ -818,6 +864,7 @@ where
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone)]
 pub struct SliceReader<'src, D: SliceDeframer> {
     src: &'src [u8],
     deframer: D,
@@ -825,6 +872,22 @@ pub struct SliceReader<'src, D: SliceDeframer> {
     start_offset: u64,
     position_overflowed: bool,
     poisoned: bool,
+}
+
+impl<'src, D> std::fmt::Debug for SliceReader<'src, D>
+where
+    D: SliceDeframer + std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SliceReader")
+            .field("len", &self.src.len())
+            .field("pos", &self.pos)
+            .field("start_offset", &self.start_offset)
+            .field("position_overflowed", &self.position_overflowed)
+            .field("poisoned", &self.poisoned)
+            .field("deframer", &self.deframer)
+            .finish()
+    }
 }
 
 impl<'src, D: SliceDeframer> SliceReader<'src, D> {
@@ -1084,6 +1147,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
 }
 
 /// An iterator-like object for manual message processing over a [`SliceReader`].
+#[derive(Debug)]
 pub struct SliceMessages<'a, 'src, D: SliceDeframer> {
     reader: &'a mut SliceReader<'src, D>,
 }
@@ -1115,6 +1179,18 @@ where
 {
     reader: &'a mut SliceReader<'src, D>,
     _phantom: PhantomData<T>,
+}
+
+impl<'a, 'src, D, T> std::fmt::Debug for SliceTypedMessages<'a, 'src, D, T>
+where
+    D: SliceDeframer + std::fmt::Debug,
+    T: StreamDeserialize<'src>,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SliceTypedMessages")
+            .field("reader", &self.reader)
+            .finish()
+    }
 }
 
 impl<'a, 'src, D: SliceDeframer, T> SliceTypedMessages<'a, 'src, D, T>
@@ -1776,5 +1852,63 @@ mod tests {
         assert!(torn_slice.is_poisoned());
         assert_eq!(torn_stream.bytes_consumed(), u64::MAX);
         assert_eq!(torn_slice.bytes_consumed(), u64::MAX);
+    }
+
+    #[test]
+    fn slice_reader_clone_and_debug_impls_work() {
+        struct Utf8Root;
+        impl<'a> StreamDeserialize<'a> for Utf8Root {
+            type Root = &'a str;
+            fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
+                flatbuffers::root::<&'a str>(payload).map_err(Error::from)
+            }
+        }
+
+        let (wire, expected) = write_stream(DefaultFramer, &["first", "second"]);
+        let mut reader = SliceReader::new(&wire, DefaultDeframer::new());
+        let slice_dbg = format!("{reader:?}");
+        assert!(slice_dbg.contains("SliceReader"));
+        assert!(slice_dbg.contains(&format!("len: {}", wire.len())));
+        assert!(slice_dbg.contains("pos: 0"));
+        assert!(slice_dbg.contains("start_offset: 0"));
+        assert!(slice_dbg.contains("poisoned: false"));
+        assert!(slice_dbg.contains("DefaultDeframer"));
+        // Must never dump raw slice bytes into Debug output.
+        assert!(!slice_dbg.contains(&format!("{:?}", &wire[..])));
+
+        // Read first frame, then clone the cursor and verify both copies read "second" independently.
+        assert_eq!(reader.read_message().unwrap().unwrap(), &expected[0][..]);
+        let mut forked = reader.clone();
+        assert_eq!(reader.read_message().unwrap().unwrap(), &expected[1][..]);
+        assert_eq!(forked.read_message().unwrap().unwrap(), &expected[1][..]);
+        assert!(reader.read_message().unwrap().is_none());
+        assert!(forked.read_message().unwrap().is_none());
+
+        // Debug allows unwrap_err() on with_start_offset when reader has consumed bytes.
+        let err = reader.with_start_offset(10).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            crate::error::ErrorKind::InvalidFrame { .. }
+        ));
+
+        let mut s_reader = StreamReader::new(std::io::Cursor::new(&wire), DefaultDeframer::new());
+        assert_eq!(s_reader.read_message().unwrap().unwrap(), &expected[0][..]);
+        let stream_dbg = format!("{s_reader:?}");
+        assert!(stream_dbg.contains("StreamReader"));
+        assert!(stream_dbg.contains(&format!("buffer_len: {}", expected[0].len())));
+        assert!(stream_dbg.contains("position:"));
+        assert!(stream_dbg.contains("poisoned: false"));
+        assert!(stream_dbg.contains("DefaultDeframer"));
+        // Must never dump raw buffer or Cursor bytes into Debug output.
+        assert!(!stream_dbg.contains(&format!("{:?}", &expected[0][..])));
+        assert!(!stream_dbg.contains(&format!("{:?}", &wire[..])));
+        assert!(format!("{:?}", s_reader.messages()).contains("Messages"));
+        assert!(format!("{:?}", s_reader.typed_messages::<Utf8Root>()).contains("TypedMessages"));
+
+        let mut b_reader = SliceReader::new(&wire, DefaultDeframer::new());
+        assert!(format!("{:?}", b_reader.messages()).contains("SliceMessages"));
+        assert!(
+            format!("{:?}", b_reader.typed_messages::<Utf8Root>()).contains("SliceTypedMessages")
+        );
     }
 }
