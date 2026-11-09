@@ -56,6 +56,17 @@ pub trait Checksum {
         buf[..Self::SIZE].copy_from_slice(&bytes[..Self::SIZE]);
         u64::from_le_bytes(buf)
     }
+
+    /// Returns the manifest algorithm identifier for this checksum strategy.
+    ///
+    /// Built-in algorithms return their normative [`ChecksumAlgoId`](crate::manifest::ChecksumAlgoId)
+    /// (`None`, `XxHash64`, `Crc32`, `Crc16`). Custom implementations default to
+    /// `ChecksumAlgoId::Custom(128)` and may override this method with their
+    /// chosen application-private identifier in `128..=255`.
+    #[inline]
+    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
+        crate::manifest::ChecksumAlgoId::Custom(128)
+    }
 }
 
 /// The value mask a `size`-byte wire field can carry: low `8 * size` bits.
@@ -87,6 +98,11 @@ impl Checksum for XxHash64 {
     fn calculate(&self, payload: &[u8]) -> u64 {
         xxhash_rust::xxh3::xxh3_64(payload)
     }
+
+    #[inline]
+    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
+        crate::manifest::ChecksumAlgoId::XxHash64
+    }
 }
 
 /// Provides an implementation of the CRC-32 (ISO-HDLC/IEEE, the zlib
@@ -117,6 +133,11 @@ impl Checksum for Crc32 {
         // crc32fast returns a u32, so we cast it to u64 for trait compatibility.
         crc32fast::hash(payload) as u64
     }
+
+    #[inline]
+    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
+        crate::manifest::ChecksumAlgoId::Crc32
+    }
 }
 
 /// Provides an implementation of the CRC-16/XMODEM checksum algorithm
@@ -144,6 +165,11 @@ impl Checksum for Crc16 {
         // crc16 returns a u16, so we cast it to u64 for trait compatibility.
         crc16::State::<crc16::XMODEM>::calculate(payload) as u64
     }
+
+    #[inline]
+    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
+        crate::manifest::ChecksumAlgoId::Crc16
+    }
 }
 
 // For backward compatibility, we can provide a "None" checksum implementation
@@ -168,6 +194,11 @@ impl Checksum for NoChecksum {
     fn verify(&self, _expected: u64, _payload: &[u8]) -> Result<()> {
         // Always succeeds - no verification needed
         Ok(())
+    }
+
+    #[inline]
+    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
+        crate::manifest::ChecksumAlgoId::None
     }
 }
 

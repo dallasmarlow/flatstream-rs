@@ -165,7 +165,7 @@ impl Framer for DefaultFramer {
 // checksum-width assertion is always evaluated.
 #[derive(Debug, Clone, Copy)]
 pub struct ChecksumFramer<C: Checksum> {
-    checksum_alg: C,
+    pub(crate) checksum_alg: C,
 }
 
 impl<C: Checksum> ChecksumFramer<C> {
@@ -510,7 +510,7 @@ impl RetrySafeDeframer for DefaultDeframer {}
 // real default bound and the const checksum-width assertion.
 #[derive(Debug, Clone, Copy)]
 pub struct ChecksumDeframer<C: Checksum> {
-    checksum_alg: C,
+    pub(crate) checksum_alg: C,
     max_frame_len: usize,
 }
 
@@ -614,7 +614,7 @@ impl<C: Checksum> RetrySafeDeframer for ChecksumDeframer<C> {}
 /// Failure semantics: Returns `ErrorKind::InvalidFrame` with context (payload len/limit) when exceeded.
 #[derive(Debug, Clone, Copy)]
 pub struct BoundedFramer<F: Framer> {
-    inner: F,
+    pub(crate) inner: F,
     max_len: usize,
 }
 
@@ -643,7 +643,7 @@ impl<F: Framer> Framer for BoundedFramer<F> {
 /// A composable adapter that adds validation to any `Framer`.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidatingFramer<F: Framer, V: Validator> {
-    inner: F,
+    pub(crate) inner: F,
     validator: V,
 }
 
@@ -666,7 +666,7 @@ impl<F: Framer, V: Validator> Framer for ValidatingFramer<F, V> {
 /// A composable adapter that adds validation to any `Deframer` or [`SliceDeframer`].
 #[derive(Debug, Clone, Copy)]
 pub struct ValidatingDeframer<D, V: Validator> {
-    inner: D,
+    pub(crate) inner: D,
     validator: V,
 }
 
@@ -749,7 +749,7 @@ impl<D: RetrySafeDeframer, V: Validator> RetrySafeDeframer for ValidatingDeframe
 // (a fn pointer is all three; a capturing closure usually is not).
 #[derive(Debug, Clone, Copy)]
 pub struct ObserverFramer<F: Framer, C: Fn(&[u8])> {
-    inner: F,
+    pub(crate) inner: F,
     callback: C,
 }
 
@@ -772,7 +772,7 @@ impl<F: Framer, C: Fn(&[u8])> Framer for ObserverFramer<F, C> {
 // Same conditional derives as `ObserverFramer`: usable with fn-pointer callbacks.
 #[derive(Debug, Clone, Copy)]
 pub struct ObserverDeframer<D, C: Fn(&[u8])> {
-    inner: D,
+    pub(crate) inner: D,
     callback: C,
 }
 

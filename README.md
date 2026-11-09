@@ -136,6 +136,7 @@ sequenceDiagram
 | `Validating*` adapters | Ensure payload safety via the `Validator` trait |
 | `MemoryPolicy` | Static opt-in buffer reclamation; `NoMemoryPolicy` is the zero-sized default |
 | `SyncPolicy` / `Durable` | Statically dispatched durability checkpoints with a confirmed byte watermark |
+| `Manifest` / `FramingProfile` / `SegmentEntry` | Crash-safe durable manifest for headerless segment sets (framing generation, checksum profile, schema generation, active vs. sealed segment state) |
 
 ## Payload Validation
 
@@ -848,6 +849,63 @@ fn reopen_journal(path: &str) -> Result<std::fs::File> {
 The contract is deliberately strict: **only `UnexpectedEof` — the crash-mid-append signature — is a torn tail** with a safe truncation point for an append-only journal whose expected failure mode is a crash during the final write. `ChecksumMismatch` is corruption inside a fully present frame (or a mismatched checksum configuration), `InvalidFrame` can mean a wrong format or a too-small configured bound, and `ValidationFailed` can mean validator drift — all of those return `Err` with the stop reason intact, because corruption and misconfiguration must never authorize truncating data a caller might still want. Run recovery with the deframer that matches the wire format (plain, matching checksum, no validators). Genuine device faults also return `Err`. The exhaustive truncation sweep in `tests/recovery_tests.rs` pins this behavior at every possible byte offset.
 
 A complete but corrupted length header can still declare a large in-bounds payload before EOF is observed; a genuinely torn 1–3 byte length header is rejected before a length is parsed. Pass a deframer tightened with `with_max_frame_len` to the largest frame the application actually writes. Raw/custom journals that deliberately write frames above 2 GiB must use the same raised bound (up to `MAX_WIRE_FRAME_LEN`) for normal reads and recovery.
+
+### Journal Manifests (Headerless Stream Sets)
+
+Because `flatstream` wire streams carry no in-band stream header or magic bytes (`docs/WIRE_FORMAT_SPEC.md`), persistent journals store a sibling `MANIFEST` file as the sole source of truth for framing generation, checksum algorithm and byte width (`checksum_width`), application schema generation, and per-segment lifecycle state (`SegmentState::Active` vs. `SegmentState::Sealed { byte_len, content_hash }`).
+
+`flatstream::manifest` (re-exported at the crate root) provides deterministic binary encoding with a domain-separated CRC-32/ISO-HDLC trailer (`"flatstream.manifest.v1"`), pre-read strategy/schema validation, and a crash-safe durable update protocol (`MANIFEST.tmp` → `File::sync_all()` → atomic `rename` → parent directory `sync_all()`):
+
+```rust
+use flatstream::{
+    ChecksumDeframer, ChecksumFramer, Crc32, HasFramingProfile, Manifest, RecoveryEnd, Result,
+    StreamWriter,
+};
+use std::fs::File;
+use std::io::BufWriter;
+
+fn main() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "flatstream-readme-manifest-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let framer = ChecksumFramer::new(Crc32::new());
+    let deframer = ChecksumDeframer::new(Crc32::new()).with_max_frame_len(1 << 20);
+
+    // 1. Create a manifest, register segment 0 as Active, and persist durably.
+    let mut manifest = Manifest::new("my-journal", framer.framing_profile(), 1)
+        .with_default_schema_id("my.schema.v1");
+    let seg0_path = manifest.add_active_segment_default_name(0)?.file_path(&dir);
+    manifest.write_to_dir(&dir)?;
+
+    // 2. Append frames and seal segment 0 with its final length and file digest.
+    {
+        let mut writer = StreamWriter::new(BufWriter::new(File::create(&seg0_path)?), framer);
+        writer.write(&"first-event")?;
+        writer.sync_all()?;
+    }
+    manifest.seal_segment_file(&dir, 0)?.set_frame_count(1);
+    manifest.write_to_dir(&dir)?;
+
+    // 3. Reopen: clean up any leftover MANIFEST.tmp, validate strategy & schema
+    //    before constructing a reader, and verify/recover each segment.
+    let reopened = Manifest::recover_dir(&dir)?;
+    reopened.verify_strategy("my-journal", &deframer, 1)?;
+    for entry in &reopened.segments {
+        let report = entry.recover_segment_file(&dir, deframer, 1)?;
+        assert_eq!(report.end, RecoveryEnd::CleanEof);
+        assert_eq!(report.frames, 1);
+    }
+
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+```
+
+See `examples/manifest_journal.rs` and `tests/manifest_tests.rs` for full segment rotation, torn-tail truncation on active segments, sealed-segment tamper rejection, and leftover `MANIFEST.tmp` recovery.
 
 ### Advanced: Manual Iteration Control
 

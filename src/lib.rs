@@ -19,6 +19,7 @@
 //! * **Memory Efficient**: Reusable buffers and minimal allocations
 //! * **Type Safe**: Generic over I/O types and framing strategies
 //! * **Journal Recovery**: Strict torn-tail detection with exact truncation offsets
+//! * **Durable Manifests**: Crash-safe segment-set manifests pinning framing, checksum, and schema generations for headerless streams
 //! * **Durability Policies**: Static group-commit cadence with durable watermarks
 //! * **Positioned Reads**: Forward receipts and caller-scratch indexed lookup
 //!
@@ -119,6 +120,7 @@ pub mod checksum;
 pub mod durability;
 pub mod error;
 pub mod framing;
+pub mod manifest;
 pub mod policy;
 pub mod reader;
 pub mod recover;
@@ -137,6 +139,12 @@ pub use framing::{
     BoundedFramer, DefaultDeframer, DefaultFramer, Deframer, DeframerExt, Framer, FramerExt,
     ObserverDeframer, ObserverFramer, RetrySafeDeframer, SliceDeframer, ValidatingDeframer,
     ValidatingFramer, DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
+};
+pub use manifest::{
+    compute_file_digest, compute_slice_digest, sync_dir, validate_segment_file_name,
+    ChecksumAlgoId, FramingProfile, HasFramingProfile, Manifest, SegmentEntry, SegmentState,
+    SequenceRange, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
+    MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1, MAX_MANIFEST_BYTES,
 };
 pub use policy::{
     AdaptiveWatermarkPolicy, Clock, MemoryPolicy, MonotonicClock, NoMemoryPolicy, NoOpPolicy,
