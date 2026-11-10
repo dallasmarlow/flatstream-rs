@@ -64,11 +64,8 @@ use flatstream::Crc16;
 #[allow(dead_code, unused_imports, clippy::extra_unused_lifetimes)]
 mod generated_schema {
     use flatbuffers::{
-        EndianScalar, Follow, ForwardsUOffset, InvalidFlatbuffer, Table, VOffsetT, Verifiable,
-        Verifier, WIPOffset,
+        Follow, InvalidFlatbuffer, Table, VOffsetT, Verifiable, Verifier, WIPOffset,
     };
-
-    pub enum TelemetryEventTableOffset {}
 
     #[derive(Copy, Clone, PartialEq)]
     pub struct TelemetryEventTable<'a> {
@@ -93,31 +90,29 @@ mod generated_schema {
         #[inline]
         pub fn create<'bldr, A: flatbuffers::Allocator>(
             fbb: &mut flatbuffers::FlatBufferBuilder<'bldr, A>,
-            args: &TelemetryEventTableArgs,
+            device_id: u64,
+            timestamp: u64,
+            value: f64,
         ) -> WIPOffset<TelemetryEventTable<'bldr>> {
             let start = fbb.start_table();
-            fbb.push_slot::<u64>(Self::VT_DEVICE_ID, args.device_id, 0);
-            fbb.push_slot::<u64>(Self::VT_TIMESTAMP, args.timestamp, 0);
-            fbb.push_slot::<f64>(Self::VT_VALUE, args.value, 0.0);
-            let o = fbb.end_table(start);
-            WIPOffset::new(o.value())
+            fbb.push_slot::<u64>(Self::VT_DEVICE_ID, device_id, 0);
+            fbb.push_slot::<u64>(Self::VT_TIMESTAMP, timestamp, 0);
+            fbb.push_slot::<f64>(Self::VT_VALUE, value, 0.0);
+            WIPOffset::new(fbb.end_table(start).value())
         }
 
         #[inline]
         pub fn device_id(&self) -> u64 {
-            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
             unsafe { self._tab.get::<u64>(Self::VT_DEVICE_ID, Some(0)).unwrap() }
         }
 
         #[inline]
         pub fn timestamp(&self) -> u64 {
-            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
             unsafe { self._tab.get::<u64>(Self::VT_TIMESTAMP, Some(0)).unwrap() }
         }
 
         #[inline]
         pub fn value(&self) -> f64 {
-            // SAFETY: `TelemetryEventTable` is constructed from a verified table buffer.
             unsafe { self._tab.get::<f64>(Self::VT_VALUE, Some(0.0)).unwrap() }
         }
     }
@@ -136,15 +131,9 @@ mod generated_schema {
             Ok(())
         }
     }
-
-    pub struct TelemetryEventTableArgs {
-        pub device_id: u64,
-        pub timestamp: u64,
-        pub value: f64,
-    }
 }
 
-use generated_schema::{TelemetryEventTable, TelemetryEventTableArgs};
+use generated_schema::TelemetryEventTable;
 
 struct TelemetryEventRoot;
 
@@ -213,14 +202,8 @@ impl StreamSerialize for TelemetryTableRecord {
         &self,
         builder: &mut FlatBufferBuilder<A>,
     ) -> flatstream::Result<()> {
-        let root = TelemetryEventTable::create(
-            builder,
-            &TelemetryEventTableArgs {
-                device_id: self.0.device_id,
-                timestamp: self.0.timestamp,
-                value: self.0.value,
-            },
-        );
+        let root =
+            TelemetryEventTable::create(builder, self.0.device_id, self.0.timestamp, self.0.value);
         builder.finish(root, None);
         Ok(())
     }
@@ -483,31 +466,49 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
         ChecksumDeframer::new(Crc32::new()),
     );
 
-    group.bench_function("bincode", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for event in &events {
-                let encoded = bincode::serialize(event).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            black_box(&buffer);
+    fn bench_owned_codec(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        name: &str,
+        events: &[TelemetryEvent],
+        expected_acc: u64,
+        encode: impl Fn(&TelemetryEvent) -> Vec<u8>,
+        decode: impl Fn(&[u8]) -> TelemetryEvent,
+    ) {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut buffer = Vec::new();
+                for event in events {
+                    let encoded = encode(event);
+                    buffer
+                        .write_all(&(encoded.len() as u32).to_le_bytes())
+                        .unwrap();
+                    buffer.write_all(&encoded).unwrap();
+                }
+                black_box(&buffer);
 
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut message_buf = vec![0u8; len];
-                reader.read_exact(&mut message_buf).unwrap();
-                let decoded: TelemetryEvent = bincode::deserialize(&message_buf).unwrap();
-                acc = decoded.fold(acc);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
+                let mut reader = Cursor::new(&buffer);
+                let mut len_bytes = [0u8; 4];
+                let mut acc = 0u64;
+                while reader.read_exact(&mut len_bytes).is_ok() {
+                    let len = u32::from_le_bytes(len_bytes) as usize;
+                    let mut msg = vec![0u8; len];
+                    reader.read_exact(&mut msg).unwrap();
+                    acc = decode(&msg).fold(acc);
+                }
+                assert_eq!(acc, expected_acc);
+                black_box(acc);
+            });
         });
-    });
+    }
+
+    bench_owned_codec(
+        &mut group,
+        "bincode",
+        &events,
+        expected_acc,
+        |e| bincode::serialize(e).unwrap(),
+        |bytes| bincode::deserialize(bytes).unwrap(),
+    );
 
     group.bench_function("bincode_reused_buf", |b| {
         b.iter(|| {
@@ -516,8 +517,9 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
             for event in &events {
                 scratch.clear();
                 bincode::serialize_into(&mut scratch, event).unwrap();
-                let len = scratch.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer
+                    .write_all(&(scratch.len() as u32).to_le_bytes())
+                    .unwrap();
                 buffer.write_all(&scratch).unwrap();
             }
             black_box(&buffer);
@@ -537,31 +539,14 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
         });
     });
 
-    group.bench_function("serde_json", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for event in &events {
-                let encoded = serde_json::to_vec(event).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            black_box(&buffer);
-
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut message_buf = vec![0u8; len];
-                reader.read_exact(&mut message_buf).unwrap();
-                let decoded: TelemetryEvent = serde_json::from_slice(&message_buf).unwrap();
-                acc = decoded.fold(acc);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
-        });
-    });
+    bench_owned_codec(
+        &mut group,
+        "serde_json",
+        &events,
+        expected_acc,
+        |e| serde_json::to_vec(e).unwrap(),
+        |bytes| serde_json::from_slice(bytes).unwrap(),
+    );
 
     group.finish();
 }

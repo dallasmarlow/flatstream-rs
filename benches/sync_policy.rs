@@ -1,6 +1,9 @@
 //! Static durability-policy overhead and real checkpoint cadence.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, measurement::WallTime, BenchmarkGroup, BenchmarkId,
+    Criterion, Throughput,
+};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
     AdaptiveWatermarkPolicy, DefaultFramer, Durable, Framer, MemoryPolicy, StreamSerialize,
@@ -278,31 +281,65 @@ fn write_batch_adjudication(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("expert_per_message_frame_policy", |b| {
-        b.iter(|| {
-            let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-            let mut writer = StreamWriter::new(sink, DefaultFramer)
-                .with_sync_policy(sync_not_due(BATCH_TOTAL_RECORDS));
-            for _ in 0..BATCH_TOTAL_RECORDS {
-                writer.write_finished(&mut builder).unwrap();
-            }
-            let sink = writer.into_inner();
-            black_box((sink.bytes.len(), sink.syncs));
+    fn bench_expert_per_message<P: SyncPolicy>(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        name: &str,
+        builder: &mut FlatBufferBuilder<'static>,
+        mut make_policy: impl FnMut() -> P,
+    ) {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
+                let mut writer =
+                    StreamWriter::new(sink, DefaultFramer).with_sync_policy(make_policy());
+                for _ in 0..BATCH_TOTAL_RECORDS {
+                    writer.write_finished(builder).unwrap();
+                }
+                let sink = writer.into_inner();
+                black_box((sink.bytes.len(), sink.syncs));
+            });
         });
-    });
+    }
 
-    group.bench_function("expert_per_message_interval_policy", |b| {
-        b.iter(|| {
-            let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-            let sync_policy = SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data);
-            let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(sync_policy);
-            for _ in 0..BATCH_TOTAL_RECORDS {
-                writer.write_finished(&mut builder).unwrap();
-            }
-            let sink = writer.into_inner();
-            black_box((sink.bytes.len(), sink.syncs));
+    bench_expert_per_message(
+        &mut group,
+        "expert_per_message_frame_policy",
+        &mut builder,
+        || sync_not_due(BATCH_TOTAL_RECORDS),
+    );
+    bench_expert_per_message(
+        &mut group,
+        "expert_per_message_interval_policy",
+        &mut builder,
+        || SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data),
+    );
+
+    fn bench_expert_write_batch<P: SyncPolicy>(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        name: &str,
+        batch_size: usize,
+        builder: &mut FlatBufferBuilder<'static>,
+        mut make_policy: impl FnMut() -> P,
+    ) {
+        group.bench_function(BenchmarkId::new(name, batch_size), |b| {
+            b.iter(|| {
+                let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
+                let mut writer = StreamWriter::new(sink, DefaultFramer);
+                let mut sync_policy = make_policy();
+                for _ in (0..BATCH_TOTAL_RECORDS).step_by(batch_size) {
+                    prototype_write_batch_expert(
+                        &mut writer,
+                        builder,
+                        &mut sync_policy,
+                        batch_size,
+                    )
+                    .unwrap();
+                }
+                let sink = writer.into_inner();
+                black_box((sink.bytes.len(), sink.syncs));
+            });
         });
-    });
+    }
 
     // 2. Batch prototypes at B in [8, 32, 128]
     for batch_size in BATCH_SIZES {
@@ -333,49 +370,19 @@ fn write_batch_adjudication(c: &mut Criterion) {
             },
         );
 
-        group.bench_function(
-            BenchmarkId::new("expert_write_batch_frame_policy", batch_size),
-            |b| {
-                b.iter(|| {
-                    let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-                    let mut writer = StreamWriter::new(sink, DefaultFramer);
-                    let mut sync_policy = sync_not_due(BATCH_TOTAL_RECORDS);
-                    for _ in (0..BATCH_TOTAL_RECORDS).step_by(batch_size) {
-                        prototype_write_batch_expert(
-                            &mut writer,
-                            &mut builder,
-                            &mut sync_policy,
-                            batch_size,
-                        )
-                        .unwrap();
-                    }
-                    let sink = writer.into_inner();
-                    black_box((sink.bytes.len(), sink.syncs));
-                });
-            },
+        bench_expert_write_batch(
+            &mut group,
+            "expert_write_batch_frame_policy",
+            batch_size,
+            &mut builder,
+            || sync_not_due(BATCH_TOTAL_RECORDS),
         );
-
-        group.bench_function(
-            BenchmarkId::new("expert_write_batch_interval_policy", batch_size),
-            |b| {
-                b.iter(|| {
-                    let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-                    let mut writer = StreamWriter::new(sink, DefaultFramer);
-                    let mut sync_policy =
-                        SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data);
-                    for _ in (0..BATCH_TOTAL_RECORDS).step_by(batch_size) {
-                        prototype_write_batch_expert(
-                            &mut writer,
-                            &mut builder,
-                            &mut sync_policy,
-                            batch_size,
-                        )
-                        .unwrap();
-                    }
-                    let sink = writer.into_inner();
-                    black_box((sink.bytes.len(), sink.syncs));
-                });
-            },
+        bench_expert_write_batch(
+            &mut group,
+            "expert_write_batch_interval_policy",
+            batch_size,
+            &mut builder,
+            || SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data),
         );
     }
 

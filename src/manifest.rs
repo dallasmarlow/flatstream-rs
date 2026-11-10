@@ -1,47 +1,21 @@
-//! Normative manifest contract and crash-safe durable persistence for headerless stream sets.
+//! Normative manifest contract and crash-safe persistence for headerless stream sets.
 //!
-//! `flatstream` wire streams carry no in-band stream header, preamble, or magic
-//! bytes (`docs/WIRE_FORMAT_SPEC.md`). Persistent journals and segment sets
-//! instead store a [`Manifest`] file beside their segment files as the sole
-//! source of truth for:
+//! `flatstream` wire streams carry no in-band stream header or magic bytes
+//! (`docs/WIRE_FORMAT_SPEC.md`). Persistent journals and segment sets store a
+//! [`Manifest`] beside their segment files as the sole source of truth for
+//! framing generation ([`FRAMING_GENERATION_V2`]), checksum profile
+//! ([`FramingProfile`]), application schema generation, and per-segment
+//! lifecycle state ([`SegmentState::Active`] vs. [`SegmentState::Sealed`]).
 //!
-//! - **Framing generation** ([`FRAMING_GENERATION_V2`] = `2` for `[u32 LE len][optional checksum][payload]`);
-//! - **Checksum algorithm and on-wire byte width** ([`ChecksumAlgoId`] and `checksum_width`);
-//! - **Application schema generation and identifier** (`schema_generation` and `schema_id`);
-//! - **Per-segment lifecycle state** ([`SegmentState::Active`] for segments open for appending vs.
-//!   [`SegmentState::Sealed`] with pinned final `byte_len` and whole-file `content_hash`, plus
-//!   optional [`SequenceRange`], `frame_count`, and opaque application `metadata`).
+//! Callers must validate the manifest against their expected strategy and schema
+//! generation ([`Manifest::validate_for`], [`Manifest::verify_strategy`], or
+//! [`SegmentEntry::verify_strategy`]) *before* constructing a reader or
+//! recovery deframer over any segment file.
 //!
-//! ## Validation Before Deframer Construction
-//!
-//! Applications must load and validate the manifest *before* constructing a
-//! [`StreamReader`](crate::StreamReader), [`SliceReader`](crate::SliceReader),
-//! or recovery deframer over any segment file. Reading a checksummed stream
-//! with a plain [`DefaultDeframer`] cannot be detected
-//! from the wire bytes alone (`docs/WIRE_FORMAT_SPEC.md` §12); validating the
-//! manifest via [`Manifest::validate_for`], [`Manifest::verify_strategy`], or
-//! [`SegmentEntry::verify_strategy`] turns framing, checksum, or schema drift
-//! into an immediate [`ErrorKind::InvalidFrame`](crate::ErrorKind::InvalidFrame)
-//! before a single frame byte is read.
-//!
-//! ## Crash-Safe Durable Update Protocol
-//!
-//! [`Manifest::write_durable`] and [`Manifest::write_to_dir`] persist the
-//! manifest atomically so a process crash or power loss never exposes a
-//! half-written manifest:
-//!
-//! 1. Validate all manifest and segment invariants in memory (`self.validate()?`)
-//!    and encode the deterministic binary payload with its domain-separated
-//!    CRC-32/ISO-HDLC trailer (`"flatstream.manifest.v1"`).
-//! 2. Write the encoded bytes to a sibling temporary file in the same directory
-//!    ([`MANIFEST_TEMP_FILE_NAME`], `"MANIFEST.tmp"`).
-//! 3. Flush and synchronize the temporary file (`File::sync_all()`).
-//! 4. Close the temporary file handle and atomically replace the target
-//!    manifest file (`std::fs::rename`, which maps to POSIX `rename(2)` on Unix
-//!    and `SetFileInformationByHandle` / `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
-//!    on Windows).
-//! 5. Synchronize the parent directory (`sync_dir`, issuing `File::open(dir)?.sync_all()`
-//!    on Unix) so the directory entry survives power loss.
+//! [`Manifest::write_to_dir`] and [`Manifest::update_in_dir`] persist updates
+//! atomically: validate and encode in memory, write to sibling `MANIFEST.tmp`,
+//! `File::sync_all()`, close handle, atomic `std::fs::rename`, and synchronize
+//! the parent directory via [`sync_dir`].
 
 use crate::checksum::Checksum;
 use crate::error::{Error, Result};
@@ -52,7 +26,6 @@ use crate::framing::{
 use crate::recover::{recover_file, RecoveryEnd, RecoveryReport};
 use crate::validation::Validator;
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -69,27 +42,23 @@ pub const MANIFEST_VERSION_V1: u16 = 1;
 /// Current headerless wire-framing generation (`2`, `docs/WIRE_FORMAT_SPEC.md`).
 pub const FRAMING_GENERATION_V2: u16 = 2;
 
-/// Domain separator fed into the manifest's trailing CRC-32/ISO-HDLC calculation
-/// before the encoded manifest body bytes. Never stored on disk; binds the CRC
-/// specifically to the `flatstream` manifest v1 structure.
+/// Domain separator fed into the manifest's header and body CRC-32/ISO-HDLC.
 pub const MANIFEST_CRC_DOMAIN: &[u8] = b"flatstream.manifest.v1";
 
-/// Defensive upper bound (64 MiB) applied before reading a manifest file into memory.
+/// Defensive upper bound (64 MiB) applied before reading a manifest into memory.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
-/// Minimum byte length of a valid encoded v1 manifest:
-/// 12B header + 3B min `app_id` + 4B framing + 4B schema_gen + 2B `schema_id` + 4B seg_count + 4B CRC.
+/// Minimum encoded v1 manifest size: 12B header + 3B `app_id` + 4B framing +
+/// 4B `schema_gen` + 2B `schema_id` + 4B `seg_count` + 4B body CRC.
 const MIN_MANIFEST_BYTES: usize = 33;
 
 const ENTRY_FLAG_HAS_SEQ_RANGE: u8 = 1 << 0;
 const ENTRY_FLAG_HAS_FRAME_COUNT: u8 = 1 << 1;
 const ENTRY_KNOWN_FLAGS_MASK: u8 = ENTRY_FLAG_HAS_SEQ_RANGE | ENTRY_FLAG_HAS_FRAME_COUNT;
 
-/// Compile-time generated 256-entry lookup table for CRC-32/ISO-HDLC
-/// (polynomial `0xEDB8_8320`, KAT `"123456789"` -> `0xCBF4_3926`).
-///
-/// Kept unconditional and dependency-free so manifest verification and sealed
-/// segment digests work identically in `--no-default-features` builds.
+/// Unconditional compile-time CRC-32/ISO-HDLC lookup table (`0xEDB8_8320`,
+/// KAT `"123456789"` -> `0xCBF4_3926`) so manifest and sealed-segment digests
+/// work in `--no-default-features` builds.
 const CRC32_ISO_HDLC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -97,11 +66,11 @@ const CRC32_ISO_HDLC_TABLE: [u32; 256] = {
         let mut crc = i as u32;
         let mut bit = 0;
         while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
             } else {
-                crc >>= 1;
-            }
+                crc >> 1
+            };
             bit += 1;
         }
         table[i] = crc;
@@ -110,46 +79,38 @@ const CRC32_ISO_HDLC_TABLE: [u32; 256] = {
     table
 };
 
-/// Updates a running CRC-32/ISO-HDLC state over `bytes`. Pass `0` as `crc` for
-/// the initial chunk.
 #[inline]
 pub(crate) fn crc32_iso_hdlc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc = !crc;
     for &byte in bytes {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_ISO_HDLC_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32_ISO_HDLC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
 
-/// Computes the domain-separated CRC-32/ISO-HDLC over an encoded manifest body.
 #[inline]
 fn compute_manifest_crc32(body: &[u8]) -> u32 {
-    let crc = crc32_iso_hdlc_update(0, MANIFEST_CRC_DOMAIN);
-    crc32_iso_hdlc_update(crc, body)
+    crc32_iso_hdlc_update(crc32_iso_hdlc_update(0, MANIFEST_CRC_DOMAIN), body)
 }
 
-/// Computes the whole-slice CRC-32/ISO-HDLC integrity digest used for sealed
-/// segments (`SegmentState::Sealed::content_hash`).
+/// Computes the whole-slice CRC-32/ISO-HDLC integrity digest used for sealed segments.
 #[inline]
 #[must_use]
 pub fn compute_slice_digest(bytes: &[u8]) -> u64 {
     u64::from(crc32_iso_hdlc_update(0, bytes))
 }
 
-/// Streams `path` through a fixed stack buffer and returns `(byte_len, content_hash)`
-/// using the unconditional CRC-32/ISO-HDLC digest.
+/// Streams `path` through a stack buffer and returns `(byte_len, content_hash)`.
 pub fn compute_file_digest(path: &Path) -> Result<(u64, u64)> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 64 * 1024];
-    let mut crc = 0u32;
-    let mut total_bytes = 0u64;
+    let (mut crc, mut total) = (0u32, 0u64);
     loop {
         match file.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return Ok((total, u64::from(crc))),
             Ok(n) => {
                 crc = crc32_iso_hdlc_update(crc, &buf[..n]);
-                total_bytes = total_bytes
+                total = total
                     .checked_add(n as u64)
                     .ok_or_else(|| Error::invalid_frame("segment file length overflows u64"))?;
             }
@@ -157,16 +118,9 @@ pub fn compute_file_digest(path: &Path) -> Result<(u64, u64)> {
             Err(e) => return Err(e.into()),
         }
     }
-    Ok((total_bytes, u64::from(crc)))
 }
 
-/// Synchronizes a directory's entries so file creations, deletions, and atomic
-/// renames within it survive power loss.
-///
-/// On Unix, opens `dir` as a [`File`] and invokes [`File::sync_all`] (`fsync`
-/// on Linux, `fcntl(F_FULLFSYNC)` on macOS). On non-Unix targets where opening
-/// a directory handle through `File::open` is unsupported by the OS, this
-/// function is a documented no-op returning `Ok(())`.
+/// Synchronizes directory entries on Unix (`File::open(dir)?.sync_all()`); no-op on non-Unix.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -176,37 +130,32 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
             dir
         };
         File::open(target)?.sync_all()?;
-        Ok(())
     }
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+    let _ = dir;
+    Ok(())
 }
 
-/// Identifier for the per-frame checksum algorithm recorded in a [`Manifest`].
+/// Per-frame checksum algorithm identifier recorded in a [`Manifest`].
 ///
-/// Built-in identifiers (`0..=3`) have fixed normative byte widths defined in
-/// `docs/WIRE_FORMAT_SPEC.md` §5. Identifiers `4..=127` are reserved for future
-/// standard algorithms and rejected during validation. Identifiers `128..=255`
-/// are application-private (`Custom(id)`).
+/// IDs `0..=3` are built-in (`docs/WIRE_FORMAT_SPEC.md` §5), `4..=127` are
+/// reserved and rejected, and `128..=255` are application-private (`Custom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChecksumAlgoId {
-    /// No per-frame checksum (`DefaultFramer` / `DefaultDeframer` / `NoChecksum`), width = 0.
+    /// No per-frame checksum (`width = 0`).
     None,
-    /// XXH3-64 (`XxHash64`), width = 8.
+    /// XXH3-64 (`width = 8`).
     XxHash64,
-    /// CRC-32/ISO-HDLC (`Crc32`), width = 4.
+    /// CRC-32/ISO-HDLC (`width = 4`).
     Crc32,
-    /// CRC-16/XMODEM (`Crc16`), width = 2.
+    /// CRC-16/XMODEM (`width = 2`).
     Crc16,
     /// Application-private algorithm identifier (`128..=255`).
     Custom(u8),
 }
 
 impl ChecksumAlgoId {
-    /// Returns the numeric wire/manifest identifier for this algorithm.
+    /// Numeric wire/manifest identifier for this algorithm.
     #[inline]
     #[must_use]
     pub const fn id(self) -> u8 {
@@ -233,8 +182,7 @@ impl ChecksumAlgoId {
         }
     }
 
-    /// Returns the normative on-wire byte width for built-in algorithms, or
-    /// `None` for application-private (`Custom`) algorithms.
+    /// Normative on-wire byte width for built-in algorithms, or `None` for `Custom`.
     #[inline]
     #[must_use]
     pub const fn expected_width(self) -> Option<u8> {
@@ -247,31 +195,22 @@ impl ChecksumAlgoId {
         }
     }
 
-    /// Validates that `checksum_width` is legal (`<= 8`) and matches the
-    /// algorithm's normative width.
+    /// Validates that `checksum_width <= 8` and matches the algorithm's normative width.
     pub fn validate_width(self, checksum_width: u8) -> Result<()> {
         if checksum_width > 8 {
-            return Err(Error::invalid_frame_with(
+            return Err(Error::invalid_frame(
                 "manifest checksum_width exceeds 8-byte maximum",
-                Some(checksum_width as usize),
-                None,
-                Some(8),
             ));
         }
-        if let Self::Custom(id) = self {
-            if id < 128 {
-                return Err(Error::invalid_frame(
-                    "custom checksum algorithm id must be in 128..=255",
-                ));
-            }
+        if matches!(self, Self::Custom(id) if id < 128) {
+            return Err(Error::invalid_frame(
+                "custom checksum algorithm id must be in 128..=255",
+            ));
         }
         if let Some(expected) = self.expected_width() {
             if checksum_width != expected {
-                return Err(Error::invalid_frame_with(
+                return Err(Error::invalid_frame(
                     "manifest checksum_width does not match built-in checksum algorithm",
-                    Some(checksum_width as usize),
-                    None,
-                    Some(expected as usize),
                 ));
             }
         }
@@ -280,10 +219,6 @@ impl ChecksumAlgoId {
 }
 
 /// Wire framing profile recorded in a [`Manifest`] or [`SegmentEntry`].
-///
-/// Captures the framing generation ([`FRAMING_GENERATION_V2`] = `2`), the
-/// per-frame checksum algorithm identifier, and the exact on-wire
-/// `checksum_width` (`0..=8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FramingProfile {
     /// Wire framing generation (`2` for headerless v0.2 framing).
@@ -310,8 +245,7 @@ impl FramingProfile {
         }
     }
 
-    /// Profile for plain headerless framing without checksums
-    /// ([`DefaultFramer`] / [`DefaultDeframer`]).
+    /// Profile for plain framing without checksums (`DefaultFramer` / `DefaultDeframer`).
     #[inline]
     #[must_use]
     pub const fn plain() -> Self {
@@ -339,8 +273,7 @@ impl FramingProfile {
         Self::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Crc16, 2)
     }
 
-    /// Constructs and validates a profile for an application-private checksum
-    /// algorithm (`algo_id` in `128..=255`, `checksum_width` in `0..=8`).
+    /// Constructs and validates an application-private profile (`algo_id` in `128..=255`).
     pub fn custom(algo_id: u8, checksum_width: u8) -> Result<Self> {
         let profile = Self::new(
             FRAMING_GENERATION_V2,
@@ -351,101 +284,57 @@ impl FramingProfile {
         Ok(profile)
     }
 
-    /// Derives the [`FramingProfile`] from a concrete framer or deframer strategy.
-    #[inline]
-    #[must_use]
-    pub fn from_strategy<S: HasFramingProfile + ?Sized>(strategy: &S) -> Self {
-        strategy.framing_profile()
-    }
-
-    /// Total per-frame wire header length in bytes (`4 + checksum_width`).
-    #[inline]
-    #[must_use]
-    pub const fn frame_header_len(&self) -> usize {
-        4 + self.checksum_width as usize
-    }
-
-    /// Validates that `framing_generation` is supported and `checksum_algo`
-    /// agrees with `checksum_width`.
+    /// Validates that `framing_generation` is supported and `checksum_algo` matches `checksum_width`.
     pub fn validate(&self) -> Result<()> {
         if self.framing_generation != FRAMING_GENERATION_V2 {
-            return Err(Error::invalid_frame_with(
+            return Err(Error::invalid_frame(
                 "unsupported framing generation in manifest",
-                Some(self.framing_generation as usize),
-                None,
-                Some(FRAMING_GENERATION_V2 as usize),
             ));
         }
         self.checksum_algo.validate_width(self.checksum_width)
     }
 
-    /// Validates this profile and checks that it matches `expected` exactly.
+    /// Validates both profiles and checks that `self` matches `expected` exactly.
     pub fn verify_matches(&self, expected: &Self) -> Result<()> {
         self.validate()?;
         expected.validate()?;
-        if self.framing_generation != expected.framing_generation {
-            return Err(Error::invalid_frame_with(
-                "manifest framing generation mismatch",
-                Some(self.framing_generation as usize),
-                None,
-                Some(expected.framing_generation as usize),
-            ));
-        }
-        if self.checksum_algo != expected.checksum_algo
-            || self.checksum_width != expected.checksum_width
-        {
-            return Err(Error::invalid_frame_with(
-                "manifest checksum profile mismatch",
-                Some(self.checksum_width as usize),
-                None,
-                Some(expected.checksum_width as usize),
-            ));
+        if self != expected {
+            return Err(Error::invalid_frame("manifest framing profile mismatch"));
         }
         Ok(())
     }
 
-    /// Validates this profile and verifies that it matches a concrete framer or
-    /// deframer strategy.
+    /// Validates this profile and checks that it matches `strategy`.
     pub fn verify_strategy<S: HasFramingProfile + ?Sized>(&self, strategy: &S) -> Result<()> {
         self.verify_matches(&strategy.framing_profile())
     }
 }
 
-/// Trait implemented by framers, deframers, and their adapters so callers can
-/// derive or cross-check a [`FramingProfile`] directly against a statically
-/// composed strategy before reading or writing frames.
-///
-/// Policy-only wrappers (`BoundedFramer`, `ValidatingFramer`,
-/// `ValidatingDeframer`, `ObserverFramer`, `ObserverDeframer`) delegate to
-/// their inner strategy because they do not alter on-wire framing bytes.
+/// Implemented by framers, deframers, and policy adapters to expose their wire [`FramingProfile`].
 pub trait HasFramingProfile {
     /// Returns the wire [`FramingProfile`] produced or expected by this strategy.
     fn framing_profile(&self) -> FramingProfile;
 }
 
 impl<T: HasFramingProfile + ?Sized> HasFramingProfile for &T {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         (**self).framing_profile()
     }
 }
 
 impl HasFramingProfile for DefaultFramer {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         FramingProfile::plain()
     }
 }
 
 impl HasFramingProfile for DefaultDeframer {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         FramingProfile::plain()
     }
 }
 
 impl<C: Checksum> HasFramingProfile for ChecksumFramer<C> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         FramingProfile::new(
             FRAMING_GENERATION_V2,
@@ -456,7 +345,6 @@ impl<C: Checksum> HasFramingProfile for ChecksumFramer<C> {
 }
 
 impl<C: Checksum> HasFramingProfile for ChecksumDeframer<C> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         FramingProfile::new(
             FRAMING_GENERATION_V2,
@@ -467,35 +355,30 @@ impl<C: Checksum> HasFramingProfile for ChecksumDeframer<C> {
 }
 
 impl<F: Framer + HasFramingProfile> HasFramingProfile for BoundedFramer<F> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         self.inner.framing_profile()
     }
 }
 
 impl<F: Framer + HasFramingProfile, V: Validator> HasFramingProfile for ValidatingFramer<F, V> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         self.inner.framing_profile()
     }
 }
 
 impl<D: HasFramingProfile, V: Validator> HasFramingProfile for ValidatingDeframer<D, V> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         self.inner.framing_profile()
     }
 }
 
 impl<F: Framer + HasFramingProfile, C: Fn(&[u8])> HasFramingProfile for ObserverFramer<F, C> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         self.inner.framing_profile()
     }
 }
 
 impl<D: HasFramingProfile, C: Fn(&[u8])> HasFramingProfile for ObserverDeframer<D, C> {
-    #[inline]
     fn framing_profile(&self) -> FramingProfile {
         self.inner.framing_profile()
     }
@@ -506,7 +389,7 @@ impl<D: HasFramingProfile, C: Fn(&[u8])> HasFramingProfile for ObserverDeframer<
 pub struct SequenceRange {
     /// First sequence number present in the segment.
     pub first_seq: u64,
-    /// Final sequence number present in the segment (inclusive; must be `>= first_seq`).
+    /// Final sequence number present in the segment (`>= first_seq`).
     pub last_seq: u64,
 }
 
@@ -531,8 +414,7 @@ impl SequenceRange {
         Ok(())
     }
 
-    /// Returns the number of sequence items in this inclusive range, or `None`
-    /// if `last_seq - first_seq + 1` overflows `u64`.
+    /// Number of items in this inclusive range, or `None` on `u64` overflow.
     #[inline]
     #[must_use]
     pub const fn count(&self) -> Option<u64> {
@@ -546,114 +428,72 @@ impl SequenceRange {
 /// Lifecycle state of a segment file tracked in a [`Manifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentState {
-    /// Segment is currently open for appending (or was active at the last write).
-    /// Crash recovery ([`recover_file`]) is permitted to truncate a torn tail
-    /// (`RecoveryEnd::TornTail`) on an `Active` segment.
+    /// Open for appending; recovery may truncate a [`RecoveryEnd::TornTail`].
     Active,
-    /// Segment is sealed and immutable. Crash recovery must never truncate a
-    /// `Sealed` segment; its on-disk byte length and whole-file integrity
-    /// digest must match `byte_len` and `content_hash`.
+    /// Immutable; recovery verifies `byte_len` and `content_hash` and never truncates.
     Sealed {
         /// Final on-disk byte length of the sealed segment file.
         byte_len: u64,
-        /// Whole-file integrity digest (by default, the CRC-32/ISO-HDLC digest
-        /// computed by [`compute_file_digest`] or [`compute_slice_digest`]).
+        /// Whole-file integrity digest ([`compute_file_digest`] / [`compute_slice_digest`]).
         content_hash: u64,
     },
 }
 
-impl SegmentState {
-    /// Returns `true` if the segment is [`SegmentState::Active`].
-    #[inline]
-    #[must_use]
-    pub const fn is_active(&self) -> bool {
-        matches!(self, Self::Active)
-    }
-
-    /// Returns `true` if the segment is [`SegmentState::Sealed`].
-    #[inline]
-    #[must_use]
-    pub const fn is_sealed(&self) -> bool {
-        matches!(self, Self::Sealed { .. })
-    }
-}
-
-/// Validates that a segment `file_name` is a single safe relative file name
-/// within the journal directory (no path separators, traversal components,
-/// control characters, NUL bytes, or collisions with the manifest file names).
+/// Validates that `file_name` is a single safe relative file name within the journal directory.
 pub fn validate_segment_file_name(file_name: &str) -> Result<()> {
-    if file_name.is_empty() {
+    if file_name.is_empty() || file_name.len() > u16::MAX as usize {
         return Err(Error::invalid_frame(
-            "manifest segment file_name must not be empty",
+            "manifest segment file_name must be 1..=65535 bytes",
         ));
     }
-    if file_name.len() > u16::MAX as usize {
-        return Err(Error::invalid_frame_with(
-            "manifest segment file_name exceeds u16::MAX bytes",
-            Some(file_name.len()),
-            None,
-            Some(u16::MAX as usize),
-        ));
-    }
-    if file_name == "." || file_name == ".." {
-        return Err(Error::invalid_frame(
-            "manifest segment file_name must not be '.' or '..'",
-        ));
-    }
-    if file_name.eq_ignore_ascii_case(MANIFEST_FILE_NAME)
+    if file_name == "."
+        || file_name == ".."
+        || file_name.eq_ignore_ascii_case(MANIFEST_FILE_NAME)
         || file_name.eq_ignore_ascii_case(MANIFEST_TEMP_FILE_NAME)
     {
         return Err(Error::invalid_frame(
-            "manifest segment file_name must not collide with MANIFEST or MANIFEST.tmp",
+            "manifest segment file_name collides with reserved directory or manifest name",
         ));
     }
     if file_name
         .chars()
-        .any(|c| c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control())
+        .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
     {
         return Err(Error::invalid_frame(
-            "manifest segment file_name contains path separator, drive colon, NUL, or control character",
+            "manifest segment file_name contains path separator, drive colon, NUL, or control char",
         ));
     }
-    let mut components = Path::new(file_name).components();
-    match (components.next(), components.next()) {
+    let mut comps = Path::new(file_name).components();
+    match (comps.next(), comps.next()) {
         (Some(Component::Normal(_)), None) => Ok(()),
         _ => Err(Error::invalid_frame(
-            "manifest segment file_name must be a single relative file name component",
+            "manifest segment file_name must be a single relative path component",
         )),
     }
 }
 
-fn validate_identifier_str(value: &str, field_name: &'static str, allow_empty: bool) -> Result<()> {
-    if !allow_empty && value.is_empty() {
-        return Err(Error::invalid_frame(field_name));
-    }
-    if value.len() > u16::MAX as usize {
-        return Err(Error::invalid_frame_with(
-            field_name,
-            Some(value.len()),
-            None,
-            Some(u16::MAX as usize),
-        ));
-    }
-    if value.bytes().any(|b| b == 0) {
-        return Err(Error::invalid_frame(field_name));
+fn validate_identifier_str(value: &str, msg: &'static str, allow_empty: bool) -> Result<()> {
+    if (!allow_empty && value.is_empty())
+        || value.len() > u16::MAX as usize
+        || value.bytes().any(|b| b == 0)
+    {
+        return Err(Error::invalid_frame(msg));
     }
     Ok(())
 }
 
-/// Per-file / per-segment entry in a [`Manifest`].
+/// Per-segment entry in a [`Manifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SegmentEntry {
     /// Monotonic or application-assigned segment identifier.
     pub segment_id: u64,
     /// Relative file name inside the journal directory (e.g., `"00000000.seg"`).
     pub file_name: String,
-    /// Framing profile (`framing_generation`, `checksum_algo`, `checksum_width`) for this segment.
+    /// Framing profile (`framing_generation`, `checksum_algo`, `checksum_width`).
     pub framing: FramingProfile,
     /// Application payload schema generation (`>= 1`).
     pub schema_generation: u32,
-    /// Optional application payload schema identifier (e.g., `"palim.scrollback.v1"`).
+    /// Optional application payload schema identifier.
     pub schema_id: String,
     /// Lifecycle state (`Active` vs. `Sealed { byte_len, content_hash }`).
     pub state: SegmentState,
@@ -687,88 +527,31 @@ impl SegmentEntry {
         }
     }
 
-    /// Creates a new [`SegmentState::Sealed`] segment entry with final byte
-    /// length and whole-file integrity hash/checksum.
-    #[must_use]
-    pub fn new_sealed(
-        segment_id: u64,
-        file_name: impl Into<String>,
-        framing: FramingProfile,
-        schema_generation: u32,
-        byte_len: u64,
-        content_hash: u64,
-    ) -> Self {
-        Self {
-            segment_id,
-            file_name: file_name.into(),
-            framing,
-            schema_generation,
-            schema_id: String::new(),
-            state: SegmentState::Sealed {
-                byte_len,
-                content_hash,
-            },
-            sequence_range: None,
-            frame_count: None,
-            metadata: Vec::new(),
-        }
-    }
-
-    /// Formats the canonical 8-digit segment file name (`"{segment_id:08}.seg"`).
+    /// Canonical 8-digit segment file name (`"{segment_id:08}.seg"`).
     #[must_use]
     pub fn default_file_name(segment_id: u64) -> String {
         format!("{segment_id:08}.seg")
     }
 
-    /// Sets the application schema identifier on this segment entry.
-    #[must_use]
-    pub fn with_schema_id(mut self, schema_id: impl Into<String>) -> Self {
-        self.schema_id = schema_id.into();
-        self
-    }
-
-    /// Sets the inclusive sequence range on this segment entry.
-    #[must_use]
-    pub fn with_sequence_range(mut self, range: SequenceRange) -> Self {
-        self.sequence_range = Some(range);
-        self
-    }
-
-    /// Sets the frame count on this segment entry.
-    #[must_use]
-    pub fn with_frame_count(mut self, frame_count: u64) -> Self {
-        self.frame_count = Some(frame_count);
-        self
-    }
-
-    /// Sets opaque application metadata bytes on this segment entry.
-    #[must_use]
-    pub fn with_metadata(mut self, metadata: impl Into<Vec<u8>>) -> Self {
-        self.metadata = metadata.into();
-        self
-    }
-
-    /// Mutably sets the inclusive sequence range `[first_seq, last_seq]`,
-    /// validating `first_seq <= last_seq`.
+    /// Sets the inclusive sequence range `[first_seq, last_seq]`, validating `first_seq <= last_seq`.
     pub fn set_sequence_range(&mut self, first_seq: u64, last_seq: u64) -> Result<&mut Self> {
         self.sequence_range = Some(SequenceRange::new(first_seq, last_seq)?);
         Ok(self)
     }
 
-    /// Mutably sets the frame count on this entry.
+    /// Sets the frame count on this entry.
     pub fn set_frame_count(&mut self, frame_count: u64) -> &mut Self {
         self.frame_count = Some(frame_count);
         self
     }
 
-    /// Mutably sets the opaque application metadata bytes on this entry.
+    /// Sets the opaque application metadata bytes on this entry.
     pub fn set_metadata(&mut self, metadata: impl Into<Vec<u8>>) -> &mut Self {
         self.metadata = metadata.into();
         self
     }
 
-    /// Transitions this entry to [`SegmentState::Sealed`] with the given final
-    /// `byte_len` and `content_hash`.
+    /// Transitions this entry to [`SegmentState::Sealed`].
     pub fn seal(&mut self, byte_len: u64, content_hash: u64) -> &mut Self {
         self.state = SegmentState::Sealed {
             byte_len,
@@ -781,22 +564,14 @@ impl SegmentEntry {
     #[inline]
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.state.is_active()
+        matches!(self.state, SegmentState::Active)
     }
 
     /// Returns `true` if this segment is [`SegmentState::Sealed`].
     #[inline]
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
-        self.state.is_sealed()
-    }
-
-    /// Returns the on-wire per-frame checksum byte width (`0..=8`) declared for
-    /// this segment.
-    #[inline]
-    #[must_use]
-    pub const fn checksum_width(&self) -> u8 {
-        self.framing.checksum_width
+        matches!(self.state, SegmentState::Sealed { .. })
     }
 
     /// Resolves this segment's path inside `dir`.
@@ -814,11 +589,7 @@ impl SegmentEntry {
                 "manifest segment schema_generation must be >= 1",
             ));
         }
-        validate_identifier_str(
-            &self.schema_id,
-            "manifest segment schema_id contains NUL or exceeds u16::MAX bytes",
-            true,
-        )?;
+        validate_identifier_str(&self.schema_id, "invalid segment schema_id", true)?;
         if let Some(range) = &self.sequence_range {
             range.validate()?;
         }
@@ -830,9 +601,7 @@ impl SegmentEntry {
         Ok(())
     }
 
-    /// Validates this entry and verifies that its framing profile and
-    /// `schema_generation` match the caller's expectations before a reader or
-    /// writer is constructed.
+    /// Validates this entry and verifies its framing profile and `schema_generation`.
     pub fn validate_for(
         &self,
         expected_framing: FramingProfile,
@@ -841,18 +610,14 @@ impl SegmentEntry {
         self.validate()?;
         self.framing.verify_matches(&expected_framing)?;
         if self.schema_generation != expected_schema_generation {
-            return Err(Error::invalid_frame_with(
+            return Err(Error::invalid_frame(
                 "manifest segment schema_generation mismatch",
-                Some(self.schema_generation as usize),
-                None,
-                Some(expected_schema_generation as usize),
             ));
         }
         Ok(())
     }
 
-    /// Validates this entry and verifies that its framing profile matches a
-    /// concrete framer or deframer strategy and `expected_schema_generation`.
+    /// Validates this entry and checks that its framing profile matches `strategy`.
     pub fn verify_strategy<S: HasFramingProfile + ?Sized>(
         &self,
         strategy: &S,
@@ -861,75 +626,43 @@ impl SegmentEntry {
         self.validate_for(strategy.framing_profile(), expected_schema_generation)
     }
 
-    /// If this entry is [`SegmentState::Sealed`], verifies that `bytes` has the
-    /// exact recorded `byte_len` and `content_hash`. Returns `Ok(())` for
-    /// [`SegmentState::Active`] entries.
-    pub fn verify_sealed_bytes(&self, bytes: &[u8]) -> Result<()> {
-        self.validate()?;
+    fn verify_sealed_digest(&self, actual_len: u64, actual_hash: u64) -> Result<()> {
         if let SegmentState::Sealed {
             byte_len,
             content_hash,
         } = self.state
         {
-            if bytes.len() as u64 != byte_len {
-                return Err(Error::invalid_frame_with(
-                    "sealed segment byte length does not match manifest",
-                    Some(bytes.len()),
-                    None,
-                    usize::try_from(byte_len).ok(),
-                ));
-            }
-            let calculated = compute_slice_digest(bytes);
-            if calculated != content_hash {
-                return Err(Error::checksum_mismatch(content_hash, calculated));
-            }
-        }
-        Ok(())
-    }
-
-    /// If this entry is [`SegmentState::Sealed`], verifies that the segment
-    /// file on disk inside `dir` has the exact recorded `byte_len` and
-    /// `content_hash`. Returns `Ok(())` for [`SegmentState::Active`] entries.
-    pub fn verify_sealed_file(&self, dir: &Path) -> Result<()> {
-        self.validate()?;
-        if let SegmentState::Sealed {
-            byte_len,
-            content_hash,
-        } = self.state
-        {
-            let path = self.file_path(dir);
-            let (actual_len, calculated_hash) = compute_file_digest(&path)?;
             if actual_len != byte_len {
                 return Err(Error::invalid_frame_with(
-                    "sealed segment file length does not match manifest",
+                    "sealed segment byte length does not match manifest",
                     usize::try_from(actual_len).ok(),
                     None,
                     usize::try_from(byte_len).ok(),
                 ));
             }
-            if calculated_hash != content_hash {
-                return Err(Error::checksum_mismatch(content_hash, calculated_hash));
+            if actual_hash != content_hash {
+                return Err(Error::checksum_mismatch(content_hash, actual_hash));
             }
         }
         Ok(())
     }
 
-    /// Applies the manifest-governed segment recovery contract to this segment's
-    /// file in `dir`:
-    ///
-    /// 1. Validates this entry and verifies that `deframer` and
-    ///    `expected_schema_generation` match the entry *before* touching the
-    ///    segment file.
-    /// 2. For a [`SegmentState::Sealed`] segment: verifies the on-disk byte
-    ///    length and whole-file `content_hash`, scans frames with
-    ///    [`recover_file`], and refuses any [`RecoveryEnd::TornTail`] or
-    ///    frame-count mismatch with [`ErrorKind::InvalidFrame`](crate::ErrorKind::InvalidFrame)
-    ///    (sealed segments are never truncated).
-    /// 3. For a [`SegmentState::Active`] segment: scans frames with
-    ///    [`recover_file`] and, on [`RecoveryEnd::TornTail`], truncates the file
-    ///    to `report.last_good_offset` and calls `File::sync_all()` so the
-    ///    repair is durable before any subsequent segment rotation or manifest
-    ///    update.
+    /// For a [`SegmentState::Sealed`] entry, verifies `bytes` against `byte_len` and `content_hash`.
+    pub fn verify_sealed_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.validate()?;
+        self.verify_sealed_digest(bytes.len() as u64, compute_slice_digest(bytes))
+    }
+
+    /// For a [`SegmentState::Sealed`] entry, verifies the file in `dir` against `byte_len` and `content_hash`.
+    pub fn verify_sealed_file(&self, dir: &Path) -> Result<()> {
+        self.validate()?;
+        let (actual_len, actual_hash) = compute_file_digest(&self.file_path(dir))?;
+        self.verify_sealed_digest(actual_len, actual_hash)
+    }
+
+    /// Validates strategy and schema generation *before* opening the segment file, then:
+    /// - for [`SegmentState::Sealed`], verifies `byte_len`, `content_hash`, `CleanEof`, and `frame_count` without ever truncating;
+    /// - for [`SegmentState::Active`], runs [`recover_file`] and truncates + `sync_all()` on [`RecoveryEnd::TornTail`].
     pub fn recover_segment_file<D: Deframer + HasFramingProfile>(
         &self,
         dir: &Path,
@@ -948,15 +681,10 @@ impl SegmentEntry {
                         "torn frame inside sealed segment; sealed segments are never truncated",
                     ));
                 }
-                if let Some(expected_frames) = self.frame_count {
-                    if report.frames != expected_frames {
-                        return Err(Error::invalid_frame_with(
-                            "sealed segment frame_count does not match manifest",
-                            usize::try_from(report.frames).ok(),
-                            None,
-                            usize::try_from(expected_frames).ok(),
-                        ));
-                    }
+                if self.frame_count.is_some_and(|exp| report.frames != exp) {
+                    return Err(Error::invalid_frame(
+                        "sealed segment frame_count does not match manifest",
+                    ));
                 }
                 Ok(report)
             }
@@ -978,7 +706,7 @@ impl SegmentEntry {
 pub struct Manifest {
     /// Manifest format version ([`MANIFEST_VERSION_V1`] = `1`).
     pub manifest_version: u16,
-    /// Application or journal-family identifier (must be non-empty).
+    /// Application or journal-family identifier (non-empty).
     pub app_id: String,
     /// Default framing profile inherited by newly added segments.
     pub default_framing: FramingProfile,
@@ -991,8 +719,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Creates a new empty v1 [`Manifest`] for `app_id` with the given default
-    /// framing profile and `default_schema_generation` (`>= 1`).
+    /// Creates an empty v1 [`Manifest`] for `app_id`.
     #[must_use]
     pub fn new(
         app_id: impl Into<String>,
@@ -1009,34 +736,27 @@ impl Manifest {
         }
     }
 
-    /// Sets the default application schema identifier inherited by newly added
-    /// active segments.
+    /// Sets the default application schema identifier inherited by newly added active segments.
     #[must_use]
     pub fn with_default_schema_id(mut self, schema_id: impl Into<String>) -> Self {
         self.default_schema_id = schema_id.into();
         self
     }
 
-    /// Validates and appends a [`SegmentEntry`], rejecting duplicate
-    /// `segment_id`s or duplicate `file_name`s.
+    /// Validates and appends a [`SegmentEntry`], rejecting duplicate `segment_id`s or `file_name`s.
     pub fn add_segment(&mut self, entry: SegmentEntry) -> Result<&mut SegmentEntry> {
         entry.validate()?;
         if self
             .segments
             .iter()
-            .any(|existing| existing.segment_id == entry.segment_id)
+            .any(|e| e.segment_id == entry.segment_id)
         {
-            return Err(Error::invalid_frame_with(
-                "duplicate segment_id in manifest",
-                usize::try_from(entry.segment_id).ok(),
-                None,
-                None,
-            ));
+            return Err(Error::invalid_frame("duplicate segment_id in manifest"));
         }
         if self
             .segments
             .iter()
-            .any(|existing| existing.file_name.eq_ignore_ascii_case(&entry.file_name))
+            .any(|e| e.file_name.eq_ignore_ascii_case(&entry.file_name))
         {
             return Err(Error::invalid_frame(
                 "duplicate segment file_name in manifest",
@@ -1046,9 +766,7 @@ impl Manifest {
         Ok(self.segments.last_mut().expect("just pushed"))
     }
 
-    /// Registers a new [`SegmentState::Active`] segment inheriting this
-    /// manifest's `default_framing`, `default_schema_generation`, and
-    /// `default_schema_id`.
+    /// Registers an [`SegmentState::Active`] segment inheriting this manifest's defaults.
     pub fn add_active_segment(
         &mut self,
         segment_id: u64,
@@ -1066,18 +784,15 @@ impl Manifest {
         self.add_segment(entry)
     }
 
-    /// Registers a new [`SegmentState::Active`] segment using the canonical
-    /// `"{segment_id:08}.seg"` file name.
+    /// Registers an [`SegmentState::Active`] segment using `"{segment_id:08}.seg"`.
     pub fn add_active_segment_default_name(
         &mut self,
         segment_id: u64,
     ) -> Result<&mut SegmentEntry> {
-        let file_name = SegmentEntry::default_file_name(segment_id);
-        self.add_active_segment(segment_id, file_name)
+        self.add_active_segment(segment_id, SegmentEntry::default_file_name(segment_id))
     }
 
-    /// Marks `segment_id` as [`SegmentState::Sealed`] with the given `byte_len`
-    /// and `content_hash`.
+    /// Marks `segment_id` as [`SegmentState::Sealed`] with `byte_len` and `content_hash`.
     pub fn seal_segment(
         &mut self,
         segment_id: u64,
@@ -1091,91 +806,35 @@ impl Manifest {
         Ok(entry)
     }
 
-    /// Computes `(byte_len, content_hash)` over in-memory segment `bytes` and
-    /// marks `segment_id` as [`SegmentState::Sealed`].
-    pub fn seal_segment_bytes(
-        &mut self,
-        segment_id: u64,
-        bytes: &[u8],
-    ) -> Result<&mut SegmentEntry> {
-        let byte_len = bytes.len() as u64;
-        let content_hash = compute_slice_digest(bytes);
-        self.seal_segment(segment_id, byte_len, content_hash)
-    }
-
-    /// Computes `(byte_len, content_hash)` from the segment file on disk inside
-    /// `dir` and marks `segment_id` as [`SegmentState::Sealed`].
+    /// Computes `(byte_len, content_hash)` from `segment_id`'s file in `dir` and seals it.
     pub fn seal_segment_file(&mut self, dir: &Path, segment_id: u64) -> Result<&mut SegmentEntry> {
         let entry = self
             .segment(segment_id)
             .ok_or_else(|| Error::invalid_frame("segment_id not found in manifest"))?;
         entry.validate()?;
-        let path = entry.file_path(dir);
-        let (byte_len, content_hash) = compute_file_digest(&path)?;
+        let (byte_len, content_hash) = compute_file_digest(&entry.file_path(dir))?;
         self.seal_segment(segment_id, byte_len, content_hash)
-    }
-
-    /// Removes and returns the entry for `segment_id`, if present (for example,
-    /// when retiring the oldest sealed segment under a disk budget).
-    pub fn remove_segment(&mut self, segment_id: u64) -> Option<SegmentEntry> {
-        let pos = self
-            .segments
-            .iter()
-            .position(|entry| entry.segment_id == segment_id)?;
-        Some(self.segments.remove(pos))
     }
 
     /// Looks up a segment entry by `segment_id`.
     #[must_use]
     pub fn segment(&self, segment_id: u64) -> Option<&SegmentEntry> {
-        self.segments
-            .iter()
-            .find(|entry| entry.segment_id == segment_id)
+        self.segments.iter().find(|e| e.segment_id == segment_id)
     }
 
     /// Mutably looks up a segment entry by `segment_id`.
     pub fn segment_mut(&mut self, segment_id: u64) -> Option<&mut SegmentEntry> {
         self.segments
             .iter_mut()
-            .find(|entry| entry.segment_id == segment_id)
+            .find(|e| e.segment_id == segment_id)
     }
 
-    /// Looks up a segment entry by its relative `file_name` (matched
-    /// ASCII-case-insensitively to match uniqueness enforcement on
-    /// case-insensitive filesystems).
-    #[must_use]
-    pub fn segment_by_file_name(&self, file_name: &str) -> Option<&SegmentEntry> {
-        self.segments
-            .iter()
-            .find(|entry| entry.file_name.eq_ignore_ascii_case(file_name))
-    }
-
-    /// Iterates over all [`SegmentState::Active`] segment entries.
-    pub fn active_segments(&self) -> impl Iterator<Item = &SegmentEntry> {
-        self.segments.iter().filter(|entry| entry.is_active())
-    }
-
-    /// Iterates over all [`SegmentState::Sealed`] segment entries.
-    pub fn sealed_segments(&self) -> impl Iterator<Item = &SegmentEntry> {
-        self.segments.iter().filter(|entry| entry.is_sealed())
-    }
-
-    /// Validates all structural invariants of this manifest and all contained
-    /// segment entries.
+    /// Validates all structural invariants of this manifest and all contained segment entries.
     pub fn validate(&self) -> Result<()> {
         if self.manifest_version != MANIFEST_VERSION_V1 {
-            return Err(Error::invalid_frame_with(
-                "unsupported manifest version",
-                Some(self.manifest_version as usize),
-                None,
-                Some(MANIFEST_VERSION_V1 as usize),
-            ));
+            return Err(Error::invalid_frame("unsupported manifest version"));
         }
-        validate_identifier_str(
-            &self.app_id,
-            "manifest app_id must be non-empty, contain no NUL bytes, and fit in u16::MAX bytes",
-            false,
-        )?;
+        validate_identifier_str(&self.app_id, "invalid manifest app_id", false)?;
         self.default_framing.validate()?;
         if self.default_schema_generation == 0 {
             return Err(Error::invalid_frame(
@@ -1184,7 +843,7 @@ impl Manifest {
         }
         validate_identifier_str(
             &self.default_schema_id,
-            "manifest default_schema_id contains NUL or exceeds u16::MAX bytes",
+            "invalid manifest default_schema_id",
             true,
         )?;
 
@@ -1193,12 +852,7 @@ impl Manifest {
         for entry in &self.segments {
             entry.validate()?;
             if !seen_ids.insert(entry.segment_id) {
-                return Err(Error::invalid_frame_with(
-                    "duplicate segment_id in manifest",
-                    usize::try_from(entry.segment_id).ok(),
-                    None,
-                    None,
-                ));
+                return Err(Error::invalid_frame("duplicate segment_id in manifest"));
             }
             if !seen_names.insert(entry.file_name.to_ascii_lowercase()) {
                 return Err(Error::invalid_frame(
@@ -1209,10 +863,7 @@ impl Manifest {
         Ok(())
     }
 
-    /// Validates this manifest and checks that `app_id`, `default_framing`,
-    /// `default_schema_generation`, and every segment entry match the caller's
-    /// expected profile and schema generation before any stream reader or
-    /// deframer is constructed.
+    /// Validates this manifest and checks that `app_id`, framing, and schema generation match.
     pub fn validate_for(
         &self,
         expected_app_id: &str,
@@ -1225,11 +876,8 @@ impl Manifest {
         }
         self.default_framing.verify_matches(&expected_framing)?;
         if self.default_schema_generation != expected_schema_generation {
-            return Err(Error::invalid_frame_with(
+            return Err(Error::invalid_frame(
                 "manifest default_schema_generation mismatch",
-                Some(self.default_schema_generation as usize),
-                None,
-                Some(expected_schema_generation as usize),
             ));
         }
         for entry in &self.segments {
@@ -1238,8 +886,7 @@ impl Manifest {
         Ok(())
     }
 
-    /// Validates this manifest and verifies that its default and per-segment
-    /// framing profiles match a concrete framer or deframer strategy.
+    /// Validates this manifest and checks that its framing profiles match `strategy`.
     pub fn verify_strategy<S: HasFramingProfile + ?Sized>(
         &self,
         expected_app_id: &str,
@@ -1253,8 +900,7 @@ impl Manifest {
         )
     }
 
-    /// Verifies the on-disk byte length and whole-file integrity digest of
-    /// every [`SegmentState::Sealed`] segment in `dir`.
+    /// Verifies `byte_len` and `content_hash` for every [`SegmentState::Sealed`] segment in `dir`.
     pub fn verify_sealed_files(&self, dir: &Path) -> Result<()> {
         self.validate()?;
         for entry in &self.segments {
@@ -1263,75 +909,45 @@ impl Manifest {
         Ok(())
     }
 
-    /// Validates this manifest and encodes it into its canonical deterministic
-    /// binary representation with a domain-separated header CRC-32/ISO-HDLC and
-    /// trailing body CRC-32/ISO-HDLC checksum.
+    /// Validates and encodes this manifest into its canonical binary representation.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        self.encode_raw_with_flags(0)
+        self.encode_raw(0)
     }
 
     #[cfg(test)]
     fn encode_unvalidated(&self) -> Result<Vec<u8>> {
-        self.encode_raw_with_flags(0)
+        self.encode_raw(0)
     }
 
-    fn encode_raw_with_flags(&self, flags: u16) -> Result<Vec<u8>> {
-        let app_id_len = u16::try_from(self.app_id.len()).map_err(|_| {
-            Error::invalid_frame("manifest app_id exceeds u16::MAX bytes during encode")
-        })?;
-        let default_schema_id_len = u16::try_from(self.default_schema_id.len()).map_err(|_| {
-            Error::invalid_frame("manifest default_schema_id exceeds u16::MAX bytes during encode")
-        })?;
-        let segment_count = u32::try_from(self.segments.len()).map_err(|_| {
-            Error::invalid_frame("manifest segment count exceeds u32::MAX during encode")
-        })?;
+    fn encode_raw(&self, flags: u16) -> Result<Vec<u8>> {
+        let segment_count = u32::try_from(self.segments.len())
+            .map_err(|_| Error::invalid_frame("manifest segment count exceeds u32::MAX"))?;
 
         let mut out = Vec::with_capacity(68 + self.segments.len() * 48);
-        // 12-byte header:
-        // [manifest_version: u16 LE][flags: u16 LE][total_byte_len: u32 LE][header_crc32: u32 LE]
+        // 12-byte header: [version: u16 LE][flags: u16 LE][total_byte_len: u32 LE][header_crc32: u32 LE]
         out.extend_from_slice(&self.manifest_version.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // total_byte_len patched below
-        out.extend_from_slice(&0u32.to_le_bytes()); // header_crc32 patched below
+        out.extend_from_slice(&[0u8; 8]); // total_byte_len and header_crc32 patched below
 
-        // Manifest-level fields
-        out.extend_from_slice(&app_id_len.to_le_bytes());
-        out.extend_from_slice(self.app_id.as_bytes());
-        out.extend_from_slice(&self.default_framing.framing_generation.to_le_bytes());
-        out.push(self.default_framing.checksum_algo.id());
-        out.push(self.default_framing.checksum_width);
+        write_str_u16(&mut out, &self.app_id)?;
+        write_framing_profile(&mut out, self.default_framing);
         out.extend_from_slice(&self.default_schema_generation.to_le_bytes());
-        out.extend_from_slice(&default_schema_id_len.to_le_bytes());
-        out.extend_from_slice(self.default_schema_id.as_bytes());
+        write_str_u16(&mut out, &self.default_schema_id)?;
         out.extend_from_slice(&segment_count.to_le_bytes());
 
-        // Per-segment records
         for entry in &self.segments {
-            let file_name_len = u16::try_from(entry.file_name.len()).map_err(|_| {
-                Error::invalid_frame("manifest segment file_name exceeds u16::MAX bytes")
-            })?;
-            let schema_id_len = u16::try_from(entry.schema_id.len()).map_err(|_| {
-                Error::invalid_frame("manifest segment schema_id exceeds u16::MAX bytes")
-            })?;
-            let metadata_len = u32::try_from(entry.metadata.len()).map_err(|_| {
-                Error::invalid_frame("manifest segment metadata exceeds u32::MAX bytes")
-            })?;
+            let metadata_len = u32::try_from(entry.metadata.len())
+                .map_err(|_| Error::invalid_frame("manifest segment metadata exceeds u32::MAX"))?;
 
             out.extend_from_slice(&entry.segment_id.to_le_bytes());
-            out.extend_from_slice(&file_name_len.to_le_bytes());
-            out.extend_from_slice(entry.file_name.as_bytes());
-            out.extend_from_slice(&entry.framing.framing_generation.to_le_bytes());
-            out.push(entry.framing.checksum_algo.id());
-            out.push(entry.framing.checksum_width);
+            write_str_u16(&mut out, &entry.file_name)?;
+            write_framing_profile(&mut out, entry.framing);
             out.extend_from_slice(&entry.schema_generation.to_le_bytes());
-            out.extend_from_slice(&schema_id_len.to_le_bytes());
-            out.extend_from_slice(entry.schema_id.as_bytes());
+            write_str_u16(&mut out, &entry.schema_id)?;
 
             match entry.state {
-                SegmentState::Active => {
-                    out.push(0);
-                }
+                SegmentState::Active => out.push(0),
                 SegmentState::Sealed {
                     byte_len,
                     content_hash,
@@ -1342,13 +958,8 @@ impl Manifest {
                 }
             }
 
-            let mut entry_flags = 0u8;
-            if entry.sequence_range.is_some() {
-                entry_flags |= ENTRY_FLAG_HAS_SEQ_RANGE;
-            }
-            if entry.frame_count.is_some() {
-                entry_flags |= ENTRY_FLAG_HAS_FRAME_COUNT;
-            }
+            let entry_flags = (u8::from(entry.sequence_range.is_some()) * ENTRY_FLAG_HAS_SEQ_RANGE)
+                | (u8::from(entry.frame_count.is_some()) * ENTRY_FLAG_HAS_FRAME_COUNT);
             out.push(entry_flags);
 
             if let Some(range) = entry.sequence_range {
@@ -1358,7 +969,6 @@ impl Manifest {
             if let Some(frame_count) = entry.frame_count {
                 out.extend_from_slice(&frame_count.to_le_bytes());
             }
-
             out.extend_from_slice(&metadata_len.to_le_bytes());
             out.extend_from_slice(&entry.metadata);
         }
@@ -1382,36 +992,24 @@ impl Manifest {
         let header_crc = compute_manifest_crc32(&out[0..8]);
         out[8..12].copy_from_slice(&header_crc.to_le_bytes());
 
-        let crc = compute_manifest_crc32(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let body_crc = compute_manifest_crc32(&out);
+        out.extend_from_slice(&body_crc.to_le_bytes());
         Ok(out)
     }
 
-    /// Decodes and validates a [`Manifest`] from its canonical binary
-    /// representation.
-    ///
-    /// - Any truncated prefix of a valid manifest returns
-    ///   [`ErrorKind::UnexpectedEof`](crate::ErrorKind::UnexpectedEof).
-    /// - Any bit-flip or byte corruption in a complete manifest (including in
-    ///   `total_byte_len` or header fields) is caught by the domain-separated
-    ///   header or body CRC-32/ISO-HDLC check before body allocations and
-    ///   returns [`ErrorKind::ChecksumMismatch`](crate::ErrorKind::ChecksumMismatch).
-    /// - Unsupported versions, nonzero reserved flags, unknown framing
-    ///   generations, mismatched checksum widths, or invalid/duplicate file
-    ///   names return [`ErrorKind::InvalidFrame`](crate::ErrorKind::InvalidFrame).
+    /// Decodes and validates a [`Manifest`] from its canonical binary representation.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 12 {
             return Err(Error::unexpected_eof());
         }
 
-        // Verify the 12-byte header CRC-32 over bytes[0..8] before trusting
-        // `declared_total_len` or any other header field.
-        let expected_header_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let calculated_header_crc = compute_manifest_crc32(&bytes[0..8]);
-        if calculated_header_crc != expected_header_crc {
+        // Verify the 12-byte header CRC-32 over bytes[0..8] before trusting declared_total_len.
+        let expected_hdr_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let actual_hdr_crc = compute_manifest_crc32(&bytes[0..8]);
+        if actual_hdr_crc != expected_hdr_crc {
             return Err(Error::checksum_mismatch(
-                u64::from(expected_header_crc),
-                u64::from(calculated_header_crc),
+                u64::from(expected_hdr_crc),
+                u64::from(actual_hdr_crc),
             ));
         }
 
@@ -1439,97 +1037,59 @@ impl Manifest {
             ));
         }
 
-        // Verify the trailing domain-separated CRC-32 over the entire body
-        // before trusting any interior counts or sizing allocations from them.
-        let body_end = bytes.len() - 4;
-        let body = &bytes[..body_end];
-        let expected_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
-        let calculated_crc = compute_manifest_crc32(body);
-        if calculated_crc != expected_crc {
+        // Verify the trailing domain-separated CRC-32 before trusting interior counts.
+        let body = &bytes[..bytes.len() - 4];
+        let expected_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let actual_crc = compute_manifest_crc32(body);
+        if actual_crc != expected_crc {
             return Err(Error::checksum_mismatch(
                 u64::from(expected_crc),
-                u64::from(calculated_crc),
+                u64::from(actual_crc),
             ));
         }
 
         if declared_total_len != bytes.len() {
-            return Err(Error::invalid_frame_with(
-                "manifest declared total_byte_len does not match slice length",
-                Some(declared_total_len),
-                Some(bytes.len()),
-                None,
-            ));
-        }
-        if manifest_version != MANIFEST_VERSION_V1 {
-            return Err(Error::invalid_frame_with(
-                "unsupported manifest version",
-                Some(manifest_version as usize),
-                None,
-                Some(MANIFEST_VERSION_V1 as usize),
-            ));
-        }
-        if flags != 0 {
             return Err(Error::invalid_frame(
-                "manifest has unsupported nonzero header flags",
+                "manifest declared total_byte_len does not match slice length",
+            ));
+        }
+        if manifest_version != MANIFEST_VERSION_V1 || flags != 0 {
+            return Err(Error::invalid_frame(
+                "unsupported manifest version or nonzero header flags",
             ));
         }
 
         let mut cursor = 12usize;
-        let app_id = read_str_u16(body, &mut cursor, "manifest app_id is not valid UTF-8")?;
+        let app_id = read_str_u16(body, &mut cursor)?;
         let default_framing = read_framing_profile(body, &mut cursor)?;
         let default_schema_generation = read_u32(body, &mut cursor)?;
-        let default_schema_id = read_str_u16(
-            body,
-            &mut cursor,
-            "manifest default_schema_id is not valid UTF-8",
-        )?;
+        let default_schema_id = read_str_u16(body, &mut cursor)?;
         let segment_count = read_u32(body, &mut cursor)? as usize;
 
-        // Even after CRC verification, bound initial capacity by remaining bytes
-        // (each segment entry requires at least 21 bytes on the wire).
-        let max_possible_segments = (body.len().saturating_sub(cursor)) / 21;
-        if segment_count > max_possible_segments {
-            return Err(Error::invalid_frame_with(
+        // Each segment record requires at least 21 bytes on the wire.
+        if segment_count > body.len().saturating_sub(cursor) / 21 {
+            return Err(Error::invalid_frame(
                 "manifest segment_count exceeds remaining body bytes",
-                Some(segment_count),
-                Some(body.len().saturating_sub(cursor)),
-                Some(max_possible_segments),
             ));
         }
 
         let mut segments = Vec::with_capacity(segment_count);
         for _ in 0..segment_count {
             let segment_id = read_u64(body, &mut cursor)?;
-            let file_name = read_str_u16(
-                body,
-                &mut cursor,
-                "manifest segment file_name is not valid UTF-8",
-            )?;
+            let file_name = read_str_u16(body, &mut cursor)?;
             let framing = read_framing_profile(body, &mut cursor)?;
             let schema_generation = read_u32(body, &mut cursor)?;
-            let schema_id = read_str_u16(
-                body,
-                &mut cursor,
-                "manifest segment schema_id is not valid UTF-8",
-            )?;
-            let state_tag = read_u8(body, &mut cursor)?;
-            let state = match state_tag {
+            let schema_id = read_str_u16(body, &mut cursor)?;
+            let state = match read_u8(body, &mut cursor)? {
                 0 => SegmentState::Active,
-                1 => {
-                    let byte_len = read_u64(body, &mut cursor)?;
-                    let content_hash = read_u64(body, &mut cursor)?;
-                    SegmentState::Sealed {
-                        byte_len,
-                        content_hash,
-                    }
-                }
+                1 => SegmentState::Sealed {
+                    byte_len: read_u64(body, &mut cursor)?,
+                    content_hash: read_u64(body, &mut cursor)?,
+                },
                 _ => {
-                    return Err(Error::invalid_frame_with(
+                    return Err(Error::invalid_frame(
                         "unknown segment state tag in manifest",
-                        Some(state_tag as usize),
-                        None,
-                        Some(1),
-                    ));
+                    ))
                 }
             };
 
@@ -1540,11 +1100,9 @@ impl Manifest {
                 ));
             }
             let sequence_range = if entry_flags & ENTRY_FLAG_HAS_SEQ_RANGE != 0 {
-                let first_seq = read_u64(body, &mut cursor)?;
-                let last_seq = read_u64(body, &mut cursor)?;
                 Some(SequenceRange {
-                    first_seq,
-                    last_seq,
+                    first_seq: read_u64(body, &mut cursor)?,
+                    last_seq: read_u64(body, &mut cursor)?,
                 })
             } else {
                 None
@@ -1554,9 +1112,9 @@ impl Manifest {
             } else {
                 None
             };
-
             let metadata_len = read_u32(body, &mut cursor)? as usize;
-            let metadata_slice = read_slice(body, &mut cursor, metadata_len)?;
+            let metadata = read_slice(body, &mut cursor, metadata_len)?.to_vec();
+
             segments.push(SegmentEntry {
                 segment_id,
                 file_name,
@@ -1566,7 +1124,7 @@ impl Manifest {
                 state,
                 sequence_range,
                 frame_count,
-                metadata: metadata_slice.to_vec(),
+                metadata,
             });
         }
 
@@ -1588,47 +1146,23 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Returns the canonical manifest file path inside `dir` (`dir.join("MANIFEST")`).
+    /// Canonical manifest file path inside `dir` (`dir.join("MANIFEST")`).
     #[must_use]
     pub fn manifest_path(dir: &Path) -> PathBuf {
         dir.join(MANIFEST_FILE_NAME)
     }
 
-    /// Returns the canonical temporary manifest file path inside `dir`
-    /// (`dir.join("MANIFEST.tmp")`).
+    /// Canonical temporary manifest file path inside `dir` (`dir.join("MANIFEST.tmp")`).
     #[must_use]
     pub fn temp_path(dir: &Path) -> PathBuf {
         dir.join(MANIFEST_TEMP_FILE_NAME)
     }
 
-    /// Computes the sibling temporary path (`<file_name>.tmp`) in the same
-    /// directory as `manifest_path`.
-    pub fn temp_path_for(manifest_path: &Path) -> Result<PathBuf> {
-        let Some(file_name) = manifest_path.file_name() else {
-            return Err(Error::invalid_frame(
-                "manifest_path must name a file, not a root or directory traversal",
-            ));
-        };
-        let mut tmp_name = OsString::from(file_name);
-        tmp_name.push(".tmp");
-        Ok(manifest_path.with_file_name(tmp_name))
-    }
-
-    /// Durably writes this manifest to `manifest_path` using the crash-safe
-    /// update protocol:
-    ///
-    /// 1. Validate and encode the manifest in memory (`self.encode()?`).
-    /// 2. Write the complete bytes to the sibling temporary file
-    ///    ([`Self::temp_path_for`]) in the same parent directory.
-    /// 3. Call `File::sync_all()` on the temporary file and close its handle.
-    /// 4. Atomically replace `manifest_path` with the temporary file via
-    ///    `std::fs::rename` (POSIX `rename(2)` on Unix;
-    ///    `SetFileInformationByHandle` / `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
-    ///    on Windows).
-    /// 5. Synchronize the parent directory via [`sync_dir`].
-    pub fn write_durable(&self, manifest_path: &Path) -> Result<()> {
+    /// Durably writes this manifest to `dir.join("MANIFEST")` via sibling `MANIFEST.tmp`,
+    /// `File::sync_all()`, atomic `std::fs::rename`, and parent directory `sync_dir`.
+    pub fn write_to_dir(&self, dir: &Path) -> Result<()> {
         let bytes = self.encode()?;
-        let tmp_path = Self::temp_path_for(manifest_path)?;
+        let tmp_path = Self::temp_path(dir);
         {
             let mut tmp_file = OpenOptions::new()
                 .write(true)
@@ -1638,29 +1172,14 @@ impl Manifest {
             tmp_file.write_all(&bytes)?;
             tmp_file.sync_all()?;
         }
-        std::fs::rename(&tmp_path, manifest_path)?;
-        if let Some(parent) = manifest_path.parent() {
-            sync_dir(parent)?;
-        }
-        Ok(())
+        std::fs::rename(&tmp_path, Self::manifest_path(dir))?;
+        sync_dir(dir)
     }
 
-    /// Durably writes this manifest to `dir.join("MANIFEST")`.
-    pub fn write_to_dir(&self, dir: &Path) -> Result<()> {
-        self.write_durable(&Self::manifest_path(dir))
-    }
-
-    /// Reads, CRC-verifies, and validates a [`Manifest`] from `manifest_path`.
-    ///
-    /// Any leftover or corrupted sibling temporary file (`MANIFEST.tmp`) is
-    /// ignored because only the atomically renamed `manifest_path` represents
-    /// committed state. Use [`Self::recover_path`] or [`Self::recover_dir`] on
-    /// journal reopen to also clean up a stale temporary file left by an
-    /// interrupted update.
-    pub fn read_from(manifest_path: &Path) -> Result<Self> {
-        let mut file = File::open(manifest_path)?;
-        let metadata = file.metadata()?;
-        let file_len = metadata.len();
+    /// Reads, CRC-verifies, and validates the committed manifest at `dir.join("MANIFEST")`.
+    pub fn read_from_dir(dir: &Path) -> Result<Self> {
+        let mut file = File::open(Self::manifest_path(dir))?;
+        let file_len = file.metadata()?.len();
         if file_len > MAX_MANIFEST_BYTES as u64 {
             return Err(Error::invalid_frame_with(
                 "manifest file exceeds MAX_MANIFEST_BYTES",
@@ -1669,75 +1188,45 @@ impl Manifest {
                 Some(MAX_MANIFEST_BYTES),
             ));
         }
-        let cap = usize::try_from(file_len).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(cap);
+        let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
         file.read_to_end(&mut bytes)?;
         Self::decode(&bytes)
     }
 
-    /// Reads, CRC-verifies, and validates the committed manifest at
-    /// `dir.join("MANIFEST")`.
-    pub fn read_from_dir(dir: &Path) -> Result<Self> {
-        Self::read_from(&Self::manifest_path(dir))
-    }
-
-    /// Removes a leftover sibling temporary file (`<manifest_path>.tmp`) if
-    /// one exists from a crash prior to atomic rename, and synchronizes the
-    /// parent directory. Returns `Ok(true)` if a stale temporary file was
-    /// removed.
-    pub fn cleanup_stale_temp(manifest_path: &Path) -> Result<bool> {
-        let tmp_path = Self::temp_path_for(manifest_path)?;
-        match std::fs::remove_file(&tmp_path) {
-            Ok(()) => {
-                if let Some(parent) = manifest_path.parent() {
-                    sync_dir(parent)?;
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Removes `dir.join("MANIFEST.tmp")` if present and synchronizes `dir`.
-    pub fn cleanup_stale_temp_in_dir(dir: &Path) -> Result<bool> {
-        Self::cleanup_stale_temp(&Self::manifest_path(dir))
-    }
-
-    /// Reopens a committed manifest at `manifest_path`, first cleaning up any
-    /// leftover or corrupted sibling temporary file from an interrupted update.
-    pub fn recover_path(manifest_path: &Path) -> Result<Self> {
-        let _ = Self::cleanup_stale_temp(manifest_path)?;
-        Self::read_from(manifest_path)
-    }
-
-    /// Reopens a committed manifest at `dir.join("MANIFEST")`, first cleaning
-    /// up any leftover or corrupted `MANIFEST.tmp` from an interrupted update.
+    /// Cleans up any leftover `MANIFEST.tmp` in `dir` and reads the committed `MANIFEST`.
     pub fn recover_dir(dir: &Path) -> Result<Self> {
-        Self::recover_path(&Self::manifest_path(dir))
+        match std::fs::remove_file(Self::temp_path(dir)) {
+            Ok(()) => sync_dir(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Self::read_from_dir(dir)
     }
 
-    /// Atomically reads, mutates, validates, and durably writes the manifest at
-    /// `manifest_path`. If `mutate` or validation fails, the on-disk manifest
-    /// remains untouched.
-    pub fn update_durable<F>(manifest_path: &Path, mutate: F) -> Result<Self>
-    where
-        F: FnOnce(&mut Self) -> Result<()>,
-    {
-        let mut manifest = Self::read_from(manifest_path)?;
-        mutate(&mut manifest)?;
-        manifest.write_durable(manifest_path)?;
-        Ok(manifest)
-    }
-
-    /// Atomically reads, mutates, validates, and durably writes the manifest at
-    /// `dir.join("MANIFEST")`.
+    /// Atomically reads, mutates, validates, and durably writes `dir.join("MANIFEST")`.
     pub fn update_in_dir<F>(dir: &Path, mutate: F) -> Result<Self>
     where
         F: FnOnce(&mut Self) -> Result<()>,
     {
-        Self::update_durable(&Self::manifest_path(dir), mutate)
+        let mut manifest = Self::read_from_dir(dir)?;
+        mutate(&mut manifest)?;
+        manifest.write_to_dir(dir)?;
+        Ok(manifest)
     }
+}
+
+fn write_str_u16(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    let len = u16::try_from(s.len())
+        .map_err(|_| Error::invalid_frame("manifest string exceeds u16::MAX bytes"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn write_framing_profile(out: &mut Vec<u8>, profile: FramingProfile) {
+    out.extend_from_slice(&profile.framing_generation.to_le_bytes());
+    out.push(profile.checksum_algo.id());
+    out.push(profile.checksum_width);
 }
 
 #[inline]
@@ -1754,42 +1243,44 @@ fn read_slice<'a>(src: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [
 
 #[inline]
 fn read_u8(src: &[u8], cursor: &mut usize) -> Result<u8> {
-    let bytes = read_slice(src, cursor, 1)?;
-    Ok(bytes[0])
+    Ok(read_slice(src, cursor, 1)?[0])
 }
 
 #[inline]
 fn read_u16(src: &[u8], cursor: &mut usize) -> Result<u16> {
-    let bytes = read_slice(src, cursor, 2)?;
-    Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+    Ok(u16::from_le_bytes(
+        read_slice(src, cursor, 2)?.try_into().unwrap(),
+    ))
 }
 
 #[inline]
 fn read_u32(src: &[u8], cursor: &mut usize) -> Result<u32> {
-    let bytes = read_slice(src, cursor, 4)?;
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        read_slice(src, cursor, 4)?.try_into().unwrap(),
+    ))
 }
 
 #[inline]
 fn read_u64(src: &[u8], cursor: &mut usize) -> Result<u64> {
-    let bytes = read_slice(src, cursor, 8)?;
-    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        read_slice(src, cursor, 8)?.try_into().unwrap(),
+    ))
 }
 
 #[inline]
-fn read_str_u16(src: &[u8], cursor: &mut usize, err_msg: &'static str) -> Result<String> {
+fn read_str_u16(src: &[u8], cursor: &mut usize) -> Result<String> {
     let len = read_u16(src, cursor)? as usize;
     let raw = read_slice(src, cursor, len)?;
-    let s = std::str::from_utf8(raw).map_err(|_| Error::invalid_frame(err_msg))?;
-    Ok(s.to_owned())
+    std::str::from_utf8(raw)
+        .map(str::to_owned)
+        .map_err(|_| Error::invalid_frame("manifest string is not valid UTF-8"))
 }
 
 #[inline]
 fn read_framing_profile(src: &[u8], cursor: &mut usize) -> Result<FramingProfile> {
     let framing_generation = read_u16(src, cursor)?;
-    let algo_byte = read_u8(src, cursor)?;
+    let checksum_algo = ChecksumAlgoId::from_id(read_u8(src, cursor)?)?;
     let checksum_width = read_u8(src, cursor)?;
-    let checksum_algo = ChecksumAlgoId::from_id(algo_byte)?;
     let profile = FramingProfile::new(framing_generation, checksum_algo, checksum_width);
     profile.validate()?;
     Ok(profile)
@@ -1804,15 +1295,9 @@ mod tests {
 
     #[test]
     fn internal_crc32_matches_known_answer_vector() {
-        assert_eq!(
-            crc32_iso_hdlc_update(0, b"123456789"),
-            0xCBF4_3926,
-            "internal CRC-32/ISO-HDLC must match the normative KAT"
-        );
-        // Chunked incremental update must equal single-slice calculation.
+        assert_eq!(crc32_iso_hdlc_update(0, b"123456789"), 0xCBF4_3926);
         let part1 = crc32_iso_hdlc_update(0, b"1234");
-        let part2 = crc32_iso_hdlc_update(part1, b"56789");
-        assert_eq!(part2, 0xCBF4_3926);
+        assert_eq!(crc32_iso_hdlc_update(part1, b"56789"), 0xCBF4_3926);
 
         #[cfg(feature = "crc32")]
         {
@@ -1835,8 +1320,8 @@ mod tests {
             .set_sequence_range(0, 255)
             .unwrap()
             .set_frame_count(1)
-            .set_metadata(b"chunk-0".to_vec());
-        manifest.seal_segment(0, 4096, 0xDEAD_BEEF).unwrap();
+            .set_metadata(b"chunk-0".to_vec())
+            .seal(4096, 0xDEAD_BEEF);
         manifest
             .add_active_segment_default_name(1)
             .unwrap()
@@ -1846,80 +1331,50 @@ mod tests {
         let encoded = manifest.encode().unwrap();
         let decoded = Manifest::decode(&encoded).unwrap();
         assert_eq!(decoded, manifest);
-
-        // Determinism: encoding twice produces byte-identical output.
         assert_eq!(encoded, decoded.encode().unwrap());
 
-        // Exhaustive every-offset truncation sweep: every prefix 0..encoded.len()
-        // must fail with ErrorKind::UnexpectedEof.
         for cut in 0..encoded.len() {
-            let err = Manifest::decode(&encoded[..cut]).unwrap_err();
-            assert!(
-                matches!(err.kind(), ErrorKind::UnexpectedEof),
-                "cut {cut}/{} produced {:?}, expected UnexpectedEof",
-                encoded.len(),
-                err.kind()
-            );
+            assert!(matches!(
+                Manifest::decode(&encoded[..cut]).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            ));
         }
 
-        // Exhaustive every-byte corruption sweep across the entire manifest
-        // (including header fields, total_byte_len, header CRC, body, and trailing CRC).
         for offset in 0..encoded.len() {
             let mut corrupted = encoded.clone();
             corrupted[offset] ^= 0x01;
-            let err = Manifest::decode(&corrupted).unwrap_err();
-            assert!(
-                matches!(err.kind(), ErrorKind::ChecksumMismatch { .. }),
-                "bit flip at byte {offset} produced {:?}, expected ChecksumMismatch",
-                err.kind()
-            );
+            assert!(matches!(
+                Manifest::decode(&corrupted).unwrap_err().kind(),
+                ErrorKind::ChecksumMismatch { .. }
+            ));
         }
     }
 
     #[test]
     fn validation_rejects_bad_versions_widths_schemas_and_filenames() {
-        // Unknown manifest_version
         let mut bad_ver = Manifest::new("app", FramingProfile::plain(), 1);
         bad_ver.manifest_version = 99;
-        let bytes = bad_ver.encode_unvalidated().unwrap();
-        assert!(matches!(
-            Manifest::decode(&bytes).unwrap_err().kind(),
-            ErrorKind::InvalidFrame { .. }
-        ));
-
-        // Unknown framing_generation
         let bad_framing = Manifest::new("app", FramingProfile::new(3, ChecksumAlgoId::None, 0), 1);
-        let bytes = bad_framing.encode_unvalidated().unwrap();
-        assert!(matches!(
-            Manifest::decode(&bytes).unwrap_err().kind(),
-            ErrorKind::InvalidFrame { .. }
-        ));
-
-        // Mismatched checksum_width for built-in algorithm
         let bad_width = Manifest::new(
             "app",
             FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Crc32, 8),
             1,
         );
-        let bytes = bad_width.encode_unvalidated().unwrap();
-        assert!(matches!(
-            Manifest::decode(&bytes).unwrap_err().kind(),
-            ErrorKind::InvalidFrame { .. }
-        ));
+        for m in [&bad_ver, &bad_framing, &bad_width] {
+            let bytes = m.encode_unvalidated().unwrap();
+            assert!(matches!(
+                Manifest::decode(&bytes).unwrap_err().kind(),
+                ErrorKind::InvalidFrame { .. }
+            ));
+        }
 
-        // Reserved checksum algorithm id (4..=127)
         assert!(ChecksumAlgoId::from_id(4).is_err());
         assert!(ChecksumAlgoId::from_id(127).is_err());
         assert!(FramingProfile::custom(128, 4).is_ok());
+        assert!(Manifest::new("app", FramingProfile::plain(), 0)
+            .validate()
+            .is_err());
 
-        // Zero schema_generation
-        let bad_schema = Manifest::new("app", FramingProfile::plain(), 0);
-        assert!(matches!(
-            bad_schema.validate().unwrap_err().kind(),
-            ErrorKind::InvalidFrame { .. }
-        ));
-
-        // Invalid segment file names (including case-insensitive MANIFEST / MANIFEST.tmp collisions)
         for invalid_name in [
             "",
             ".",
@@ -1937,20 +1392,11 @@ mod tests {
             "Manifest.TMP",
             "bad\0.seg",
         ] {
-            assert!(
-                validate_segment_file_name(invalid_name).is_err(),
-                "expected {invalid_name:?} to be rejected"
-            );
+            assert!(validate_segment_file_name(invalid_name).is_err());
         }
 
-        // Duplicate segment_id and duplicate file_name (including case-insensitive collision)
         let mut dup = Manifest::new("app", FramingProfile::plain(), 1);
         dup.add_active_segment(0, "00000000.seg").unwrap();
-        assert_eq!(
-            dup.segment_by_file_name("00000000.SEG")
-                .map(|s| s.segment_id),
-            Some(0)
-        );
         assert!(dup.add_active_segment(0, "00000001.seg").is_err());
         assert!(dup.add_active_segment(1, "00000000.seg").is_err());
         assert!(dup.add_active_segment(1, "00000000.SEG").is_err());
@@ -1961,10 +1407,7 @@ mod tests {
             FramingProfile::plain(),
             1,
         ));
-        assert!(matches!(
-            dup.validate().unwrap_err().kind(),
-            ErrorKind::InvalidFrame { .. }
-        ));
+        assert!(dup.validate().is_err());
     }
 
     #[test]

@@ -14,49 +14,31 @@ use std::num::NonZeroU64;
 // # Instruction-Count Suite (Gungraun)
 //
 // Callgrind instruction counts for the framing micro-workloads over 100
-// telemetry frames. Unlike the wall-clock Criterion suite these counts are
-// immune to scheduler/thermal noise — but they are NOT machine-universal
-// constants: they are stable only for a pinned toolchain, dependency set,
-// target, and flags. Compare runs within one pinned environment
-// (scripts/instruction_counts.sh pins the container); treat deltas across
-// environments as meaningless.
-//
-// ## Position-accounting isolation (task A2)
-//
-// The end-to-end workloads below cannot, on their own, say how much of a
-// write/read is the `StreamWriter`/`StreamReader` position accounting versus
-// the builder and framing work they share. A2 isolates it by *pairing* each
-// accounted path against a `*_direct` twin that performs byte-identical builder,
-// framing, and checksum work but drives the `Framer`/`Deframer` straight over a
-// raw `Cursor` — no `CountingWriter`/`CountingReader`, no receipt arithmetic,
-// no `FrameReceipt`/`ReadFrame`. The instruction delta between a twin and its
-// accounted sibling is therefore the accounting cost alone.
-//
-// Three writer arms and three reader arms per framing scheme make the
-// distinction the task calls out — "counting wrappers and receipt arithmetic
-// execute on every frame" — visible separately:
-//
-// - `*_direct`         — baseline: framing only, no accounting.
-// - `write_accounted` / `write_crc32` / `read_*` — the common accounted path
-//                        (`write_finished` / `process_all`). The byte counter
-//                        increments every I/O call, but the receipt it feeds is
-//                        discarded, so its arithmetic is a DCE candidate.
-// - `*_receipt`        — `write_finished_with_receipt` /
-//                        `process_all_with_receipt` with the receipt
-//                        `black_box`ed so frame_start/wire_len math cannot be
-//                        elided: the full receipt cost.
-//
-// Both schemes (default and CRC-32) are covered. The `write_xxhash64` /
-// `read_xxhash64` and policy arms are retained unchanged as the continuity
-// baseline for the E3/E4 findings recorded in the same environment.
-//
-// Requires valgrind (Linux) and a matching `gungraun-runner`; run via
-// scripts/instruction_counts.sh. Gated behind the `instruction_bench` feature
-// so plain `cargo bench` skips it. Stream/event construction for the read
-// benches runs outside the measured section via setup functions.
+// telemetry frames (`end_to_end_workloads` and `framing_only_workloads`).
+// Run via `scripts/instruction_counts.sh` (gated behind `instruction_bench`).
 // ---
 
 const MESSAGE_COUNT: usize = 100;
+const PREALLOCATED_WIRE_CAPACITY: usize = 8192;
+const PREWARMED_PAYLOAD_CAPACITY: usize = 128;
+
+macro_rules! bench_fn {
+    ($name:ident, setup = $setup:ident, ($arg:ident : $arg_ty:ty) -> $ret_ty:ty $body:block) => {
+        #[library_benchmark]
+        #[bench::messages_100(setup = $setup)]
+        fn $name($arg: $arg_ty) -> $ret_ty $body
+    };
+    ($name:ident, setup = $setup:ident, (mut $arg:ident : $arg_ty:ty) -> $ret_ty:ty $body:block) => {
+        #[library_benchmark]
+        #[bench::messages_100(setup = $setup)]
+        fn $name(mut $arg: $arg_ty) -> $ret_ty $body
+    };
+    ($name:ident, setup = $setup:ident, (($a:pat_param, $b:pat_param) : $arg_ty:ty) -> $ret_ty:ty $body:block) => {
+        #[library_benchmark]
+        #[bench::messages_100(setup = $setup)]
+        fn $name(($a, $b): $arg_ty) -> $ret_ty $body
+    };
+}
 
 struct TelemetryEvent {
     device_id: u64,
@@ -69,13 +51,10 @@ impl StreamSerialize for TelemetryEvent {
         &self,
         builder: &mut FlatBufferBuilder<A>,
     ) -> flatstream::Result<()> {
-        // Stack-staged: a heap Vec here would put an allocation inside every
-        // measured iteration and pollute the instruction counts.
         let mut data = [0u8; 24];
         data[..8].copy_from_slice(&self.device_id.to_le_bytes());
         data[8..16].copy_from_slice(&self.timestamp.to_le_bytes());
         data[16..].copy_from_slice(&self.value.to_le_bytes());
-
         let data_vec = builder.create_vector(&data);
         builder.finish(data_vec, None);
         Ok(())
@@ -95,18 +74,6 @@ fn events() -> Vec<TelemetryEvent> {
 struct CountedDurable {
     inner: Cursor<Vec<u8>>,
     syncs: usize,
-}
-
-struct GateOpenNoOp;
-
-impl MemoryPolicy for GateOpenNoOp {
-    fn should_reset(&mut self, _: usize, _: usize) -> Option<ReclamationReason> {
-        None
-    }
-
-    fn baseline_capacity(&self) -> usize {
-        1
-    }
 }
 
 impl CountedDurable {
@@ -151,6 +118,18 @@ impl Durable for CountedDurable {
     }
 }
 
+struct GateOpenNoOp;
+
+impl MemoryPolicy for GateOpenNoOp {
+    fn should_reset(&mut self, _: usize, _: usize) -> Option<ReclamationReason> {
+        None
+    }
+
+    fn baseline_capacity(&self) -> usize {
+        1
+    }
+}
+
 fn build_stream<F: Framer>(framer: F) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut writer = StreamWriter::new(Cursor::new(&mut buf), framer);
@@ -177,12 +156,10 @@ fn events_with_writer_parity() -> Vec<TelemetryEvent> {
     assert_eq!(
         frame_all_direct_bytes(&events, &DefaultFramer),
         frame_all_accounted_bytes(&events, DefaultFramer),
-        "default direct/accounted baselines must emit identical bytes"
     );
     assert_eq!(
         frame_all_direct_bytes(&events, &ChecksumFramer::new(Crc32::new())),
         frame_all_accounted_bytes(&events, ChecksumFramer::new(Crc32::new())),
-        "CRC-32 direct/accounted baselines must emit identical bytes"
     );
     events
 }
@@ -196,37 +173,16 @@ fn write_all_simple<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
     buf.len()
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_default(events: Vec<TelemetryEvent>) -> usize {
-    write_all_simple(&events, DefaultFramer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_xxhash64(events: Vec<TelemetryEvent>) -> usize {
-    write_all_simple(&events, ChecksumFramer::new(XxHash64::new()))
-}
-
-// --- A2 writer position-accounting isolation ---
-//
-// `write_direct` and `write_crc32_direct` are the accounting-free baselines:
-// they reuse one `FlatBufferBuilder` and call the framer straight over a raw
-// `Cursor`, doing byte-identical serialize + frame work to the accounted arms
-// but without the `CountingWriter`, receipt arithmetic, or sync/memory backend
-// calls a `StreamWriter` runs on every frame.
-
 fn frame_all_direct_bytes<F: Framer>(events: &[TelemetryEvent], framer: &F) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::new();
     let mut buf = Vec::new();
-    // Match the accounted arms' sink exactly (`Cursor<&mut Vec<u8>>`) so the
-    // only difference measured is the accounting the `StreamWriter` layers on.
     let mut sink = Cursor::new(&mut buf);
     for event in events {
         builder.reset();
         black_box(event).serialize(&mut builder).unwrap();
-        let payload = builder.finished_data();
-        framer.frame_and_write(&mut sink, payload).unwrap();
+        framer
+            .frame_and_write(&mut sink, builder.finished_data())
+            .unwrap();
     }
     buf
 }
@@ -268,85 +224,6 @@ fn frame_all_receipt<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
     black_box((buf.len(), receipt_acc)).0
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_direct(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_direct(&events, &DefaultFramer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_accounted(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_accounted(&events, DefaultFramer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_receipt(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_receipt(&events, DefaultFramer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_crc32_direct(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_direct(&events, &ChecksumFramer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_crc32(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_accounted(&events, ChecksumFramer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events_with_writer_parity)]
-fn write_crc32_receipt(events: Vec<TelemetryEvent>) -> usize {
-    frame_all_receipt(&events, ChecksumFramer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_sync_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
-    let policy = SyncEveryNFrames::new(
-        NonZeroU64::new((MESSAGE_COUNT + 1) as u64).unwrap(),
-        SyncMode::Data,
-    );
-    let mut writer =
-        StreamWriter::new(CountedDurable::new(), DefaultFramer).with_sync_policy(policy);
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
-    }
-    writer.into_inner().inner.into_inner().len()
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_sync_policy_once(events: Vec<TelemetryEvent>) -> usize {
-    let policy = SyncEveryNFrames::new(
-        NonZeroU64::new(MESSAGE_COUNT as u64).unwrap(),
-        SyncMode::Data,
-    );
-    let mut writer =
-        StreamWriter::new(CountedDurable::new(), DefaultFramer).with_sync_policy(policy);
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
-    }
-    let sink = writer.into_inner();
-    black_box(sink.syncs);
-    sink.inner.into_inner().len()
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_memory_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
-    let mut writer =
-        StreamWriter::new(Cursor::new(Vec::new()), DefaultFramer).with_memory_policy(GateOpenNoOp);
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
-    }
-    writer.into_inner().into_inner().len()
-}
-
 fn read_len_all<D: Deframer>(data: &[u8], deframer: D) -> usize {
     let mut reader = StreamReader::new(Cursor::new(data), deframer);
     let mut total = 0;
@@ -358,27 +235,6 @@ fn read_len_all<D: Deframer>(data: &[u8], deframer: D) -> usize {
         .unwrap();
     total
 }
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_default(data: Vec<u8>) -> usize {
-    read_len_all(&data, DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = xxhash64_stream)]
-fn read_xxhash64(data: Vec<u8>) -> usize {
-    read_len_all(&data, ChecksumDeframer::new(XxHash64::new()))
-}
-
-// --- A2 reader position-accounting isolation ---
-//
-// `read_*_direct` drive the `Deframer` straight over a raw `Cursor` with a
-// caller-owned buffer, doing byte-identical header/checksum/payload work to the
-// accounted arms but without the `CountingReader` byte tally, `bytes_consumed`
-// arithmetic, or `ReadFrame`/`FrameReceipt` construction a `StreamReader` runs
-// per frame. Every arm calls the same non-inlined payload consumer so LLVM
-// cannot replace the read with a known length.
 
 #[inline(never)]
 fn consume_payload(payload: &[u8]) -> usize {
@@ -425,42 +281,6 @@ fn deframe_all_receipt<D: Deframer>(data: &[u8], deframer: D) -> usize {
     black_box((total, receipt_acc)).0
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_direct(data: Vec<u8>) -> usize {
-    deframe_all_direct(&data, &DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_accounted(data: Vec<u8>) -> usize {
-    deframe_all_accounted(&data, DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_receipt(data: Vec<u8>) -> usize {
-    deframe_all_receipt(&data, DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32_direct(data: Vec<u8>) -> usize {
-    deframe_all_direct(&data, &ChecksumDeframer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32(data: Vec<u8>) -> usize {
-    deframe_all_accounted(&data, ChecksumDeframer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32_receipt(data: Vec<u8>) -> usize {
-    deframe_all_receipt(&data, ChecksumDeframer::new(Crc32::new()))
-}
-
 fn deframe_all_slice_direct<D: SliceDeframer>(data: &[u8], deframer: &D) -> usize {
     let mut pos = 0usize;
     let mut total = 0usize;
@@ -498,55 +318,120 @@ fn deframe_all_slice_receipt<D: SliceDeframer>(data: &[u8], deframer: D) -> usiz
     black_box((total, receipt_acc)).0
 }
 
+bench_fn!(write_default, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    write_all_simple(&events, DefaultFramer)
+});
+bench_fn!(write_xxhash64, setup = events, (events: Vec<TelemetryEvent>) -> usize {
+    write_all_simple(&events, ChecksumFramer::new(XxHash64::new()))
+});
+bench_fn!(write_direct, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_direct(&events, &DefaultFramer)
+});
+bench_fn!(write_accounted, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_accounted(&events, DefaultFramer)
+});
+bench_fn!(write_receipt, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_receipt(&events, DefaultFramer)
+});
+bench_fn!(write_crc32_direct, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_direct(&events, &ChecksumFramer::new(Crc32::new()))
+});
+bench_fn!(write_crc32, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_accounted(&events, ChecksumFramer::new(Crc32::new()))
+});
+bench_fn!(write_crc32_receipt, setup = events_with_writer_parity, (events: Vec<TelemetryEvent>) -> usize {
+    frame_all_receipt(&events, ChecksumFramer::new(Crc32::new()))
+});
+
 #[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_slice_direct(data: Vec<u8>) -> usize {
+#[bench::messages_100(setup = events)]
+fn write_static_sync_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
+    let policy = SyncEveryNFrames::new(
+        NonZeroU64::new((MESSAGE_COUNT + 1) as u64).unwrap(),
+        SyncMode::Data,
+    );
+    let mut writer =
+        StreamWriter::new(CountedDurable::new(), DefaultFramer).with_sync_policy(policy);
+    for event in &events {
+        writer.write(black_box(event)).unwrap();
+    }
+    writer.into_inner().inner.into_inner().len()
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = events)]
+fn write_static_sync_policy_once(events: Vec<TelemetryEvent>) -> usize {
+    let policy = SyncEveryNFrames::new(
+        NonZeroU64::new(MESSAGE_COUNT as u64).unwrap(),
+        SyncMode::Data,
+    );
+    let mut writer =
+        StreamWriter::new(CountedDurable::new(), DefaultFramer).with_sync_policy(policy);
+    for event in &events {
+        writer.write(black_box(event)).unwrap();
+    }
+    let sink = writer.into_inner();
+    black_box(sink.syncs);
+    sink.inner.into_inner().len()
+}
+
+#[library_benchmark]
+#[bench::messages_100(setup = events)]
+fn write_static_memory_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
+    let mut writer =
+        StreamWriter::new(Cursor::new(Vec::new()), DefaultFramer).with_memory_policy(GateOpenNoOp);
+    for event in &events {
+        writer.write(black_box(event)).unwrap();
+    }
+    writer.into_inner().into_inner().len()
+}
+
+bench_fn!(read_default, setup = default_stream, (data: Vec<u8>) -> usize {
+    read_len_all(&data, DefaultDeframer::new())
+});
+bench_fn!(read_xxhash64, setup = xxhash64_stream, (data: Vec<u8>) -> usize {
+    read_len_all(&data, ChecksumDeframer::new(XxHash64::new()))
+});
+bench_fn!(read_direct, setup = default_stream, (data: Vec<u8>) -> usize {
+    deframe_all_direct(&data, &DefaultDeframer::new())
+});
+bench_fn!(read_accounted, setup = default_stream, (data: Vec<u8>) -> usize {
+    deframe_all_accounted(&data, DefaultDeframer::new())
+});
+bench_fn!(read_receipt, setup = default_stream, (data: Vec<u8>) -> usize {
+    deframe_all_receipt(&data, DefaultDeframer::new())
+});
+bench_fn!(read_crc32_direct, setup = crc32_stream, (data: Vec<u8>) -> usize {
+    deframe_all_direct(&data, &ChecksumDeframer::new(Crc32::new()))
+});
+bench_fn!(read_crc32, setup = crc32_stream, (data: Vec<u8>) -> usize {
+    deframe_all_accounted(&data, ChecksumDeframer::new(Crc32::new()))
+});
+bench_fn!(read_crc32_receipt, setup = crc32_stream, (data: Vec<u8>) -> usize {
+    deframe_all_receipt(&data, ChecksumDeframer::new(Crc32::new()))
+});
+bench_fn!(read_slice_direct, setup = default_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_direct(&data, &DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_slice_accounted(data: Vec<u8>) -> usize {
+});
+bench_fn!(read_slice_accounted, setup = default_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_accounted(&data, DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn read_slice_receipt(data: Vec<u8>) -> usize {
+});
+bench_fn!(read_slice_receipt, setup = default_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_receipt(&data, DefaultDeframer::new())
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32_slice_direct(data: Vec<u8>) -> usize {
+});
+bench_fn!(read_crc32_slice_direct, setup = crc32_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_direct(&data, &ChecksumDeframer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32_slice_accounted(data: Vec<u8>) -> usize {
+});
+bench_fn!(read_crc32_slice_accounted, setup = crc32_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_accounted(&data, ChecksumDeframer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn read_crc32_slice_receipt(data: Vec<u8>) -> usize {
+});
+bench_fn!(read_crc32_slice_receipt, setup = crc32_stream, (data: Vec<u8>) -> usize {
     deframe_all_slice_receipt(&data, ChecksumDeframer::new(Crc32::new()))
-}
+});
 
 // =============================================================================
 // Framing-Only Workloads (Task A5 / P4)
-//
-// Unlike `end_to_end_workloads`, which include `FlatBufferBuilder` allocation,
-// per-frame serialization, output `Vec` growth, and first-frame reader buffer
-// growth inside the measured region, every arm in `framing_only_workloads`
-// performs all builder serialization, buffer preallocation, reader/writer
-// construction, and warmup inside `setup`, and returns its owned fixture so
-// teardown/deallocation happens outside the Callgrind-measured region.
 // =============================================================================
-
-const PREALLOCATED_WIRE_CAPACITY: usize = 8192;
-const PREWARMED_PAYLOAD_CAPACITY: usize = 128;
 
 type PrebuiltBuilders = Vec<FlatBufferBuilder<'static>>;
 type VecCursor = Cursor<Vec<u8>>;
@@ -658,55 +543,48 @@ fn frame_prebuilt_receipt<F: Framer>(
     (out, builders, writer)
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_direct)]
-fn framing_write_direct(
-    (builders, sink): (PrebuiltBuilders, VecCursor),
-) -> (usize, PrebuiltBuilders, VecCursor) {
-    frame_prebuilt_direct(builders, sink, DefaultFramer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_accounted)]
-fn framing_write_accounted(
-    (builders, writer): (PrebuiltBuilders, DefaultCursorWriter),
-) -> (usize, PrebuiltBuilders, DefaultCursorWriter) {
-    frame_prebuilt_accounted(builders, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_accounted)]
-fn framing_write_receipt(
-    (builders, writer): (PrebuiltBuilders, DefaultCursorWriter),
-) -> (usize, PrebuiltBuilders, DefaultCursorWriter) {
-    frame_prebuilt_receipt(builders, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_direct)]
-fn framing_write_crc32_direct(
-    (builders, sink): (PrebuiltBuilders, VecCursor),
-) -> (usize, PrebuiltBuilders, VecCursor) {
-    frame_prebuilt_direct(builders, sink, ChecksumFramer::new(Crc32::new()))
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_crc32_accounted)]
-fn framing_write_crc32(
-    (builders, writer): (PrebuiltBuilders, Crc32CursorWriter),
-) -> (usize, PrebuiltBuilders, Crc32CursorWriter) {
-    frame_prebuilt_accounted(builders, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_write_crc32_accounted)]
-fn framing_write_crc32_receipt(
-    (builders, writer): (PrebuiltBuilders, Crc32CursorWriter),
-) -> (usize, PrebuiltBuilders, Crc32CursorWriter) {
-    frame_prebuilt_receipt(builders, writer)
-}
-
-// --- Framing-only policy isolation (pre-warmed builder + preallocated CountedDurable) ---
+bench_fn!(
+    framing_write_direct,
+    setup = setup_framing_write_direct,
+    ((builders, sink): (PrebuiltBuilders, VecCursor)) -> (usize, PrebuiltBuilders, VecCursor) {
+        frame_prebuilt_direct(builders, sink, DefaultFramer)
+    }
+);
+bench_fn!(
+    framing_write_accounted,
+    setup = setup_framing_write_accounted,
+    ((builders, writer): (PrebuiltBuilders, DefaultCursorWriter)) -> (usize, PrebuiltBuilders, DefaultCursorWriter) {
+        frame_prebuilt_accounted(builders, writer)
+    }
+);
+bench_fn!(
+    framing_write_receipt,
+    setup = setup_framing_write_accounted,
+    ((builders, writer): (PrebuiltBuilders, DefaultCursorWriter)) -> (usize, PrebuiltBuilders, DefaultCursorWriter) {
+        frame_prebuilt_receipt(builders, writer)
+    }
+);
+bench_fn!(
+    framing_write_crc32_direct,
+    setup = setup_framing_write_direct,
+    ((builders, sink): (PrebuiltBuilders, VecCursor)) -> (usize, PrebuiltBuilders, VecCursor) {
+        frame_prebuilt_direct(builders, sink, ChecksumFramer::new(Crc32::new()))
+    }
+);
+bench_fn!(
+    framing_write_crc32,
+    setup = setup_framing_write_crc32_accounted,
+    ((builders, writer): (PrebuiltBuilders, Crc32CursorWriter)) -> (usize, PrebuiltBuilders, Crc32CursorWriter) {
+        frame_prebuilt_accounted(builders, writer)
+    }
+);
+bench_fn!(
+    framing_write_crc32_receipt,
+    setup = setup_framing_write_crc32_accounted,
+    ((builders, writer): (PrebuiltBuilders, Crc32CursorWriter)) -> (usize, PrebuiltBuilders, Crc32CursorWriter) {
+        frame_prebuilt_receipt(builders, writer)
+    }
+);
 
 fn new_warmed_writer() -> WarmedDefaultWriter {
     StreamWriter::with_builder(
@@ -743,61 +621,57 @@ fn setup_warmed_memory_not_due_writer() -> (Vec<TelemetryEvent>, WarmedMemoryWri
     )
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = setup_warmed_default_writer)]
-fn framing_write_default_warmed(
-    (events, mut writer): (Vec<TelemetryEvent>, WarmedDefaultWriter),
-) -> (usize, Vec<TelemetryEvent>, WarmedDefaultWriter) {
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
+bench_fn!(
+    framing_write_default_warmed,
+    setup = setup_warmed_default_writer,
+    ((events, mut writer): (Vec<TelemetryEvent>, WarmedDefaultWriter)) -> (usize, Vec<TelemetryEvent>, WarmedDefaultWriter) {
+        for event in &events {
+            writer.write(black_box(event)).unwrap();
+        }
+        (writer.bytes_written() as usize, events, writer)
     }
-    (writer.bytes_written() as usize, events, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_warmed_sync_not_due_writer)]
-fn framing_write_static_sync_policy_not_due(
-    (events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter),
-) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
+);
+bench_fn!(
+    framing_write_static_sync_policy_not_due,
+    setup = setup_warmed_sync_not_due_writer,
+    ((events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter)) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
+        for event in &events {
+            writer.write(black_box(event)).unwrap();
+        }
+        (writer.bytes_written() as usize, events, writer)
     }
-    (writer.bytes_written() as usize, events, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_warmed_sync_once_writer)]
-fn framing_write_static_sync_policy_once(
-    (events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter),
-) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
+);
+bench_fn!(
+    framing_write_static_sync_policy_once,
+    setup = setup_warmed_sync_once_writer,
+    ((events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter)) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
+        for event in &events {
+            writer.write(black_box(event)).unwrap();
+        }
+        (writer.bytes_written() as usize, events, writer)
     }
-    (writer.bytes_written() as usize, events, writer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_warmed_memory_not_due_writer)]
-fn framing_write_static_memory_policy_not_due(
-    (events, mut writer): (Vec<TelemetryEvent>, WarmedMemoryWriter),
-) -> (usize, Vec<TelemetryEvent>, WarmedMemoryWriter) {
-    for event in &events {
-        writer.write(black_box(event)).unwrap();
+);
+bench_fn!(
+    framing_write_static_memory_policy_not_due,
+    setup = setup_warmed_memory_not_due_writer,
+    ((events, mut writer): (Vec<TelemetryEvent>, WarmedMemoryWriter)) -> (usize, Vec<TelemetryEvent>, WarmedMemoryWriter) {
+        for event in &events {
+            writer.write(black_box(event)).unwrap();
+        }
+        (writer.bytes_written() as usize, events, writer)
     }
-    (writer.bytes_written() as usize, events, writer)
-}
-
-// --- Framing-only reader position-accounting & SliceReader isolation ---
+);
 
 fn stream_with_warmup_frame<F: Framer>(framer: F) -> Vec<u8> {
     let mut buf = Vec::with_capacity(PREALLOCATED_WIRE_CAPACITY);
     let mut writer = StreamWriter::new(Cursor::new(&mut buf), framer);
-    let warmup = TelemetryEvent {
-        device_id: 0,
-        timestamp: 1672531200,
-        value: 0.0,
-    };
-    writer.write(&warmup).unwrap();
+    writer
+        .write(&TelemetryEvent {
+            device_id: 0,
+            timestamp: 1672531200,
+            value: 0.0,
+        })
+        .unwrap();
     for event in events() {
         writer.write(&event).unwrap();
     }
@@ -811,11 +685,10 @@ fn setup_warmed_direct_reader<F: Framer, D: Deframer>(
 ) -> (VecCursor, Vec<u8>) {
     let mut cursor = Cursor::new(stream_with_warmup_frame(framer));
     let mut buffer = Vec::with_capacity(PREWARMED_PAYLOAD_CAPACITY);
-    let n = deframer
+    assert!(deframer
         .read_and_deframe(&mut cursor, &mut buffer)
         .unwrap()
-        .expect("warmup frame");
-    assert!(n > 0);
+        .is_some());
     (cursor, buffer)
 }
 
@@ -889,97 +762,72 @@ fn deframe_warmed_receipt<D: Deframer>(reader: &mut StreamReader<VecCursor, D>) 
     black_box((total, receipt_acc)).0
 }
 
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_direct)]
-fn framing_read_direct(
-    (mut cursor, mut buffer): (VecCursor, Vec<u8>),
-) -> (usize, VecCursor, Vec<u8>) {
-    let total = deframe_warmed_direct(&mut cursor, &mut buffer, &DefaultDeframer::new());
-    (total, cursor, buffer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_accounted)]
-fn framing_read_accounted(mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
-    let total = deframe_warmed_accounted(&mut reader);
-    (total, reader)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_accounted)]
-fn framing_read_receipt(mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
-    let total = deframe_warmed_receipt(&mut reader);
-    (total, reader)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_crc32_direct)]
-fn framing_read_crc32_direct(
-    (mut cursor, mut buffer): (VecCursor, Vec<u8>),
-) -> (usize, VecCursor, Vec<u8>) {
-    let total = deframe_warmed_direct(
-        &mut cursor,
-        &mut buffer,
-        &ChecksumDeframer::new(Crc32::new()),
-    );
-    (total, cursor, buffer)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_crc32_accounted)]
-fn framing_read_crc32(mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
-    let total = deframe_warmed_accounted(&mut reader);
-    (total, reader)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = setup_framing_read_crc32_accounted)]
-fn framing_read_crc32_receipt(mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
-    let total = deframe_warmed_receipt(&mut reader);
-    (total, reader)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn framing_read_slice_direct(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_direct(&data, &DefaultDeframer::new());
-    (total, data)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn framing_read_slice_accounted(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_accounted(&data, DefaultDeframer::new());
-    (total, data)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = default_stream)]
-fn framing_read_slice_receipt(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_receipt(&data, DefaultDeframer::new());
-    (total, data)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn framing_read_crc32_slice_direct(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_direct(&data, &ChecksumDeframer::new(Crc32::new()));
-    (total, data)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn framing_read_crc32_slice_accounted(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_accounted(&data, ChecksumDeframer::new(Crc32::new()));
-    (total, data)
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = crc32_stream)]
-fn framing_read_crc32_slice_receipt(data: Vec<u8>) -> (usize, Vec<u8>) {
-    let total = deframe_all_slice_receipt(&data, ChecksumDeframer::new(Crc32::new()));
-    (total, data)
-}
+bench_fn!(
+    framing_read_direct,
+    setup = setup_framing_read_direct,
+    ((mut cursor, mut buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
+        let total = deframe_warmed_direct(&mut cursor, &mut buffer, &DefaultDeframer::new());
+        (total, cursor, buffer)
+    }
+);
+bench_fn!(
+    framing_read_accounted,
+    setup = setup_framing_read_accounted,
+    (mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
+        let total = deframe_warmed_accounted(&mut reader);
+        (total, reader)
+    }
+);
+bench_fn!(
+    framing_read_receipt,
+    setup = setup_framing_read_accounted,
+    (mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
+        let total = deframe_warmed_receipt(&mut reader);
+        (total, reader)
+    }
+);
+bench_fn!(
+    framing_read_crc32_direct,
+    setup = setup_framing_read_crc32_direct,
+    ((mut cursor, mut buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
+        let total = deframe_warmed_direct(&mut cursor, &mut buffer, &ChecksumDeframer::new(Crc32::new()));
+        (total, cursor, buffer)
+    }
+);
+bench_fn!(
+    framing_read_crc32,
+    setup = setup_framing_read_crc32_accounted,
+    (mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
+        let total = deframe_warmed_accounted(&mut reader);
+        (total, reader)
+    }
+);
+bench_fn!(
+    framing_read_crc32_receipt,
+    setup = setup_framing_read_crc32_accounted,
+    (mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
+        let total = deframe_warmed_receipt(&mut reader);
+        (total, reader)
+    }
+);
+bench_fn!(framing_read_slice_direct, setup = default_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_direct(&data, &DefaultDeframer::new()), data)
+});
+bench_fn!(framing_read_slice_accounted, setup = default_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_accounted(&data, DefaultDeframer::new()), data)
+});
+bench_fn!(framing_read_slice_receipt, setup = default_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_receipt(&data, DefaultDeframer::new()), data)
+});
+bench_fn!(framing_read_crc32_slice_direct, setup = crc32_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_direct(&data, &ChecksumDeframer::new(Crc32::new())), data)
+});
+bench_fn!(framing_read_crc32_slice_accounted, setup = crc32_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_accounted(&data, ChecksumDeframer::new(Crc32::new())), data)
+});
+bench_fn!(framing_read_crc32_slice_receipt, setup = crc32_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {
+    (deframe_all_slice_receipt(&data, ChecksumDeframer::new(Crc32::new())), data)
+});
 
 library_benchmark_group!(
     name = end_to_end_workloads;
@@ -991,21 +839,18 @@ library_benchmark_group!(
         write_static_sync_policy_once,
         read_default,
         read_xxhash64,
-        // A2 writer position-accounting isolation (default + CRC-32)
         write_direct,
         write_accounted,
         write_receipt,
         write_crc32_direct,
         write_crc32,
         write_crc32_receipt,
-        // A2 reader position-accounting isolation (default + CRC-32)
         read_direct,
         read_accounted,
         read_receipt,
         read_crc32_direct,
         read_crc32,
         read_crc32_receipt,
-        // E5 borrowed-slice reader position-accounting isolation (default + CRC-32)
         read_slice_direct,
         read_slice_accounted,
         read_slice_receipt,
@@ -1017,26 +862,22 @@ library_benchmark_group!(
 library_benchmark_group!(
     name = framing_only_workloads;
     benchmarks =
-        // Writer position-accounting over prebuilt payloads and preallocated sink
         framing_write_direct,
         framing_write_accounted,
         framing_write_receipt,
         framing_write_crc32_direct,
         framing_write_crc32,
         framing_write_crc32_receipt,
-        // Writer policy dispatch over pre-warmed builder and preallocated CountedDurable
         framing_write_default_warmed,
         framing_write_static_sync_policy_not_due,
         framing_write_static_sync_policy_once,
         framing_write_static_memory_policy_not_due,
-        // Reader position-accounting over pre-warmed buffer (zero allocation/growth)
         framing_read_direct,
         framing_read_accounted,
         framing_read_receipt,
         framing_read_crc32_direct,
         framing_read_crc32,
         framing_read_crc32_receipt,
-        // Borrowed-slice reader over prebuilt wire bytes (zero allocation/deallocation)
         framing_read_slice_direct,
         framing_read_slice_accounted,
         framing_read_slice_receipt,

@@ -4,22 +4,13 @@ use std::io::{self, IoSlice, Write};
 /// Controls how [`FaultyWriter`] handles [`Write::write_vectored`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectoredMode {
-    /// Genuinely consumes across multiple [`IoSlice`]s up to `max_chunk` bytes
-    /// per call, exercising `write_frame_vectored`'s slice-advancement loop
-    /// across header, checksum, and payload boundaries.
+    /// Consumes across multiple [`IoSlice`]s up to `max_chunk` bytes per call.
     NativeVectored,
-    /// Delegates `write_vectored` to `self.write` on the first non-empty slice,
-    /// exercising the non-vectoring sink fallback path.
+    /// Delegates `write_vectored` to `self.write` on the first non-empty slice.
     FallbackSingleWrite,
 }
 
 /// Deterministic writer-side fault-injection harness mirroring `FaultyReader`.
-///
-/// Supports configurable short writes (`max_chunk`), `write` vs `write_vectored`
-/// advancement (`VectoredMode`), periodic `ErrorKind::Interrupted` injection,
-/// `WriteZero` stalls (`stall_after_bytes`), hard I/O failures after a byte
-/// budget (`fail_after_bytes`), and failures on `flush()` or `Durable` sync
-/// checkpoints (`fail_on_flush`, `fail_on_sync`).
 #[derive(Debug)]
 pub struct FaultyWriter<W> {
     inner: W,
@@ -31,12 +22,12 @@ pub struct FaultyWriter<W> {
     fail_on_flush: Option<io::ErrorKind>,
     fail_on_sync: Option<io::ErrorKind>,
     call_counter: usize,
-    accepted_bytes: usize,
-    write_calls: usize,
-    vectored_calls: usize,
-    flush_calls: usize,
-    sync_data_calls: usize,
-    sync_all_calls: usize,
+    pub accepted_bytes: usize,
+    pub write_calls: usize,
+    pub vectored_calls: usize,
+    pub flush_calls: usize,
+    pub sync_data_calls: usize,
+    pub sync_all_calls: usize,
 }
 
 impl<W> FaultyWriter<W> {
@@ -66,10 +57,7 @@ impl<W> FaultyWriter<W> {
     }
 
     pub fn with_max_chunk(mut self, max_chunk: usize) -> Self {
-        assert!(
-            max_chunk > 0,
-            "max_chunk must be > 0 (use stall_after_bytes for WriteZero)"
-        );
+        assert!(max_chunk > 0);
         self.max_chunk = Some(max_chunk);
         self
     }
@@ -107,58 +95,31 @@ impl<W> FaultyWriter<W> {
         self.fail_on_sync = None;
     }
 
-    pub fn accepted_bytes(&self) -> usize {
-        self.accepted_bytes
-    }
-
-    pub fn write_calls(&self) -> usize {
-        self.write_calls
-    }
-
-    pub fn vectored_calls(&self) -> usize {
-        self.vectored_calls
-    }
-
-    pub fn flush_calls(&self) -> usize {
-        self.flush_calls
-    }
-
-    pub fn sync_data_calls(&self) -> usize {
-        self.sync_data_calls
-    }
-
-    pub fn sync_all_calls(&self) -> usize {
-        self.sync_all_calls
-    }
-
     pub fn into_inner(self) -> W {
         self.inner
     }
 
-    /// Computes how many bytes this call may accept (`Ok(0)` indicates a
-    /// `WriteZero` stall), or returns an injected `io::Error`.
     fn negotiate_budget(&mut self, requested: usize) -> io::Result<usize> {
         if requested == 0 {
             return Ok(0);
         }
         self.call_counter += 1;
-        if let Some(n) = self.interrupted_every {
-            if n != 0 && self.call_counter.is_multiple_of(n) {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
-            }
+        if self
+            .interrupted_every
+            .is_some_and(|n| n != 0 && self.call_counter.is_multiple_of(n))
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         if let Some((budget, kind)) = self.fail_after_bytes {
             if self.accepted_bytes >= budget {
-                return Err(io::Error::new(
-                    kind,
-                    "injected writer fault after byte budget",
-                ));
+                return Err(io::Error::new(kind, "injected writer fault"));
             }
         }
-        if let Some(budget) = self.stall_after_bytes {
-            if self.accepted_bytes >= budget {
-                return Ok(0);
-            }
+        if self
+            .stall_after_bytes
+            .is_some_and(|budget| self.accepted_bytes >= budget)
+        {
+            return Ok(0);
         }
 
         let mut allowed = requested;
@@ -190,31 +151,25 @@ impl<W: Write> Write for FaultyWriter<W> {
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         self.vectored_calls += 1;
         match self.vectored_mode {
-            VectoredMode::FallbackSingleWrite => {
-                let Some(first) = bufs.iter().find(|s| !s.is_empty()) else {
-                    return Ok(0);
-                };
-                self.write(first)
-            }
+            VectoredMode::FallbackSingleWrite => match bufs.iter().find(|s| !s.is_empty()) {
+                Some(first) => self.write(first),
+                None => Ok(0),
+            },
             VectoredMode::NativeVectored => {
                 let total_requested: usize = bufs.iter().map(|s| s.len()).sum();
                 let mut remaining = self.negotiate_budget(total_requested)?;
-                if remaining == 0 {
-                    return Ok(0);
-                }
                 let mut total_written = 0usize;
                 for slice in bufs {
                     if remaining == 0 {
                         break;
                     }
-                    if slice.is_empty() {
-                        continue;
-                    }
                     let take = slice.len().min(remaining);
-                    self.inner.write_all(&slice[..take])?;
-                    self.accepted_bytes += take;
-                    total_written += take;
-                    remaining -= take;
+                    if take > 0 {
+                        self.inner.write_all(&slice[..take])?;
+                        self.accepted_bytes += take;
+                        total_written += take;
+                        remaining -= take;
+                    }
                 }
                 Ok(total_written)
             }

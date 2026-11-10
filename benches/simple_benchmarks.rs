@@ -453,32 +453,44 @@ fn run_write_read_cycle_group<C: SimpleBenchmarkCase>(c: &mut Criterion, group_n
         });
     });
 
-    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`)
-    group.bench_function("bincode", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = bincode::serialize(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: C = bincode::deserialize(&msg).unwrap();
-                acc = decoded.fold_event(acc);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
+    let mut bench_owned = |name: &str, encode: fn(&C) -> Vec<u8>, decode: fn(&[u8]) -> C| {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut buffer = Vec::new();
+                for e in &events {
+                    let encoded = encode(e);
+                    buffer
+                        .write_all(&(encoded.len() as u32).to_le_bytes())
+                        .unwrap();
+                    buffer.write_all(&encoded).unwrap();
+                }
+                let mut reader = Cursor::new(&buffer);
+                let mut len_bytes = [0u8; 4];
+                let mut acc = 0u64;
+                while reader.read_exact(&mut len_bytes).is_ok() {
+                    let len = u32::from_le_bytes(len_bytes) as usize;
+                    let mut msg = vec![0u8; len];
+                    reader.read_exact(&mut msg).unwrap();
+                    acc = decode(&msg).fold_event(acc);
+                }
+                assert_eq!(acc, expected_acc);
+                black_box((buffer, acc));
+            });
         });
-    });
+    };
 
-    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize` over reused scratch `Vec<u8>`)
+    bench_owned(
+        "bincode",
+        |e| bincode::serialize(e).unwrap(),
+        |bytes| bincode::deserialize(bytes).unwrap(),
+    );
+
+    bench_owned(
+        "serde_json",
+        |e| serde_json::to_vec(e).unwrap(),
+        |bytes| serde_json::from_slice(bytes).unwrap(),
+    );
+
     group.bench_function("bincode_reused_buf", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -486,8 +498,9 @@ fn run_write_read_cycle_group<C: SimpleBenchmarkCase>(c: &mut Criterion, group_n
             for e in &events {
                 scratch.clear();
                 bincode::serialize_into(&mut scratch, e).unwrap();
-                let len = scratch.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer
+                    .write_all(&(scratch.len() as u32).to_le_bytes())
+                    .unwrap();
                 buffer.write_all(&scratch).unwrap();
             }
             let mut reader = Cursor::new(&buffer);
@@ -498,31 +511,6 @@ fn run_write_read_cycle_group<C: SimpleBenchmarkCase>(c: &mut Criterion, group_n
                 scratch.resize(len, 0);
                 reader.read_exact(&mut scratch[..len]).unwrap();
                 let decoded: C = bincode::deserialize(&scratch[..len]).unwrap();
-                acc = decoded.fold_event(acc);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`)
-    group.bench_function("serde_json", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = serde_json::to_vec(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: C = serde_json::from_slice(&msg).unwrap();
                 acc = decoded.fold_event(acc);
             }
             assert_eq!(acc, expected_acc);
