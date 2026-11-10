@@ -12,7 +12,7 @@
 //    1,000 small messages written after a 5 MiB warmup burst, comparing a
 //    retained high-water builder against a right-sized builder.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
     self as flatstream, AdaptiveWatermarkPolicy, DefaultFramer, StreamSerialize, StreamWriter,
@@ -35,22 +35,9 @@ impl StreamSerialize for SmallMessage {
     }
 }
 
-struct MediumMessage<'a>(&'a [u8]);
+struct BytesMessage<'a>(&'a [u8]);
 
-impl StreamSerialize for MediumMessage<'_> {
-    fn serialize<A: flatbuffers::Allocator>(
-        &self,
-        builder: &mut FlatBufferBuilder<A>,
-    ) -> flatstream::Result<()> {
-        let vec = builder.create_vector(self.0);
-        builder.finish(vec, None);
-        Ok(())
-    }
-}
-
-struct LargeMessage<'a>(&'a [u8]);
-
-impl StreamSerialize for LargeMessage<'_> {
+impl StreamSerialize for BytesMessage<'_> {
     fn serialize<A: flatbuffers::Allocator>(
         &self,
         builder: &mut FlatBufferBuilder<A>,
@@ -63,8 +50,8 @@ impl StreamSerialize for LargeMessage<'_> {
 
 enum MixedMessage<'a> {
     Small(SmallMessage),
-    Medium(MediumMessage<'a>),
-    Large(LargeMessage<'a>),
+    Medium(BytesMessage<'a>),
+    Large(BytesMessage<'a>),
 }
 
 impl StreamSerialize for MixedMessage<'_> {
@@ -73,9 +60,8 @@ impl StreamSerialize for MixedMessage<'_> {
         builder: &mut FlatBufferBuilder<A>,
     ) -> flatstream::Result<()> {
         match self {
-            MixedMessage::Small(s) => s.serialize(builder),
-            MixedMessage::Medium(m) => m.serialize(builder),
-            MixedMessage::Large(l) => l.serialize(builder),
+            Self::Small(s) => s.serialize(builder),
+            Self::Medium(m) | Self::Large(m) => m.serialize(builder),
         }
     }
 }
@@ -83,60 +69,27 @@ impl StreamSerialize for MixedMessage<'_> {
 impl MixedMessage<'_> {
     fn size_hint(&self) -> usize {
         match self {
-            MixedMessage::Small(_) => 64,
-            MixedMessage::Medium(m) => m.0.len(),
-            MixedMessage::Large(l) => l.0.len(),
+            Self::Small(_) => 64,
+            Self::Medium(m) | Self::Large(m) => m.0.len(),
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum MemoryPressureStrategy {
-    SimpleMode,
-    AdaptiveWatermark,
-    ExpertMultipleBuilders,
+#[inline]
+fn encode_and_write<W: std::io::Write, T: StreamSerialize>(
+    writer: &mut StreamWriter<W, DefaultFramer>,
+    builder: &mut FlatBufferBuilder<'_>,
+    msg: &T,
+) {
+    builder.reset();
+    msg.serialize(builder).unwrap();
+    writer.write_finished(builder).unwrap();
 }
 
-impl MemoryPressureStrategy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::SimpleMode => "simple_mode",
-            Self::AdaptiveWatermark => "adaptive_watermark_policy",
-            Self::ExpertMultipleBuilders => "expert_multiple_builders",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum LongRunningStrategy {
-    SimpleMode,
-    ExpertReallocates,
-    ExpertTieredBuffers,
-}
-
-impl LongRunningStrategy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::SimpleMode => "simple_mode_reuses_large_buffer",
-            Self::ExpertReallocates => "expert_mode_reallocates_large",
-            Self::ExpertTieredBuffers => "expert_mode_adaptive_tiered_buffers",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SustainedStrategy {
-    BloatedBuilder,
-    RightSizedBuilder,
-}
-
-impl SustainedStrategy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::BloatedBuilder => "bloated_builder_after_5mib_burst",
-            Self::RightSizedBuilder => "right_sized_builder",
-        }
-    }
+#[inline]
+fn temp_file_writer() -> StreamWriter<'static, BufWriter<NamedTempFile>, DefaultFramer> {
+    let temp_file = NamedTempFile::new().unwrap();
+    StreamWriter::new(BufWriter::new(temp_file), DefaultFramer)
 }
 
 // --- Group 1: Memory Pressure (1 x 10 MiB + 1,000 Small Messages in Memory) ---
@@ -147,66 +100,50 @@ fn benchmark_memory_pressure(c: &mut Criterion) {
 
     let small_messages: Vec<_> = (0..1000).map(SmallMessage).collect();
     let large_payload = vec![0u8; 10 * 1024 * 1024];
-    let large_message = LargeMessage(&large_payload);
+    let large_message = BytesMessage(&large_payload);
     group.throughput(Throughput::Elements((1 + small_messages.len()) as u64));
 
-    let strategies = [
-        MemoryPressureStrategy::SimpleMode,
-        MemoryPressureStrategy::AdaptiveWatermark,
-        MemoryPressureStrategy::ExpertMultipleBuilders,
-    ];
+    group.bench_function("simple_mode", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
+            writer.write(&large_message).unwrap();
+            for msg in &small_messages {
+                writer.write(msg).unwrap();
+            }
+            black_box(buffer);
+        });
+    });
 
-    for strategy in strategies {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(strategy.as_str()),
-            &strategy,
-            |b, &strat| match strat {
-                MemoryPressureStrategy::SimpleMode => {
-                    b.iter(|| {
-                        let mut buffer = Vec::new();
-                        let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                        writer.write(&large_message).unwrap();
-                        for msg in &small_messages {
-                            writer.write(msg).unwrap();
-                        }
-                        black_box(buffer);
-                    });
-                }
-                MemoryPressureStrategy::AdaptiveWatermark => {
-                    b.iter(|| {
-                        let mut buffer = Vec::new();
-                        let policy = AdaptiveWatermarkPolicy::new(4, 5).with_baseline(16 * 1024);
-                        let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer)
-                            .with_memory_policy(policy);
-                        writer.write(&large_message).unwrap();
-                        for msg in &small_messages {
-                            writer.write(msg).unwrap();
-                        }
-                        black_box(buffer);
-                    });
-                }
-                MemoryPressureStrategy::ExpertMultipleBuilders => {
-                    b.iter(|| {
-                        let mut buffer = Vec::new();
-                        let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                        let mut small_builder = FlatBufferBuilder::new();
-                        {
-                            let mut large_builder = FlatBufferBuilder::new();
-                            large_builder.reset();
-                            large_message.serialize(&mut large_builder).unwrap();
-                            writer.write_finished(&mut large_builder).unwrap();
-                        }
-                        for msg in &small_messages {
-                            small_builder.reset();
-                            msg.serialize(&mut small_builder).unwrap();
-                            writer.write_finished(&mut small_builder).unwrap();
-                        }
-                        black_box(buffer);
-                    });
-                }
-            },
-        );
-    }
+    group.bench_function("adaptive_watermark_policy", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let policy = AdaptiveWatermarkPolicy::new(4, 5).with_baseline(16 * 1024);
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer)
+                .with_memory_policy(policy);
+            writer.write(&large_message).unwrap();
+            for msg in &small_messages {
+                writer.write(msg).unwrap();
+            }
+            black_box(buffer);
+        });
+    });
+
+    group.bench_function("expert_multiple_builders", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
+            let mut small_builder = FlatBufferBuilder::new();
+            {
+                let mut large_builder = FlatBufferBuilder::new();
+                encode_and_write(&mut writer, &mut large_builder, &large_message);
+            }
+            for msg in &small_messages {
+                encode_and_write(&mut writer, &mut small_builder, msg);
+            }
+            black_box(buffer);
+        });
+    });
 
     group.finish();
 }
@@ -224,100 +161,72 @@ fn benchmark_long_running_agent(c: &mut Criterion) {
     for i in 0..1000 {
         workload.push(MixedMessage::Small(SmallMessage(i)));
         if i % 100 == 0 {
-            workload.push(MixedMessage::Medium(MediumMessage(&medium_payload)));
+            workload.push(MixedMessage::Medium(BytesMessage(&medium_payload)));
         }
     }
-    workload.push(MixedMessage::Large(LargeMessage(&large_payload)));
+    workload.push(MixedMessage::Large(BytesMessage(&large_payload)));
     group.throughput(Throughput::Elements(workload.len() as u64));
 
-    let strategies = [
-        LongRunningStrategy::SimpleMode,
-        LongRunningStrategy::ExpertReallocates,
-        LongRunningStrategy::ExpertTieredBuffers,
-    ];
+    group.bench_function("simple_mode_reuses_large_buffer", |b| {
+        b.iter(|| {
+            let mut stream_writer = temp_file_writer();
+            for msg in &workload {
+                stream_writer.write(msg).unwrap();
+            }
+            stream_writer.flush().unwrap();
+            black_box(stream_writer);
+        });
+    });
 
-    for strategy in strategies {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(strategy.as_str()),
-            &strategy,
-            |b, &strat| match strat {
-                LongRunningStrategy::SimpleMode => {
-                    b.iter(|| {
-                        let temp_file = NamedTempFile::new().unwrap();
-                        let writer = BufWriter::new(temp_file);
-                        let mut stream_writer = StreamWriter::new(writer, DefaultFramer);
-                        for msg in &workload {
-                            stream_writer.write(msg).unwrap();
-                        }
-                        stream_writer.flush().unwrap();
-                        black_box(stream_writer);
-                    });
-                }
-                LongRunningStrategy::ExpertReallocates => {
-                    b.iter(|| {
-                        let temp_file = NamedTempFile::new().unwrap();
-                        let writer = BufWriter::new(temp_file);
-                        let mut stream_writer = StreamWriter::new(writer, DefaultFramer);
-                        let mut small_builder = FlatBufferBuilder::new();
-                        let mut medium_builder = FlatBufferBuilder::new();
+    group.bench_function("expert_mode_reallocates_large", |b| {
+        b.iter(|| {
+            let mut stream_writer = temp_file_writer();
+            let mut small_builder = FlatBufferBuilder::new();
+            let mut medium_builder = FlatBufferBuilder::new();
 
-                        for msg in &workload {
-                            match msg {
-                                MixedMessage::Small(s) => {
-                                    small_builder.reset();
-                                    s.serialize(&mut small_builder).unwrap();
-                                    stream_writer.write_finished(&mut small_builder).unwrap();
-                                }
-                                MixedMessage::Medium(m) => {
-                                    medium_builder.reset();
-                                    m.serialize(&mut medium_builder).unwrap();
-                                    stream_writer.write_finished(&mut medium_builder).unwrap();
-                                }
-                                MixedMessage::Large(l) => {
-                                    let mut large_builder = FlatBufferBuilder::new();
-                                    l.serialize(&mut large_builder).unwrap();
-                                    stream_writer.write_finished(&mut large_builder).unwrap();
-                                }
-                            }
-                        }
-                        stream_writer.flush().unwrap();
-                        black_box(stream_writer);
-                    });
+            for msg in &workload {
+                match msg {
+                    MixedMessage::Small(s) => {
+                        encode_and_write(&mut stream_writer, &mut small_builder, s);
+                    }
+                    MixedMessage::Medium(m) => {
+                        encode_and_write(&mut stream_writer, &mut medium_builder, m);
+                    }
+                    MixedMessage::Large(l) => {
+                        let mut large_builder = FlatBufferBuilder::new();
+                        encode_and_write(&mut stream_writer, &mut large_builder, l);
+                    }
                 }
-                LongRunningStrategy::ExpertTieredBuffers => {
-                    b.iter(|| {
-                        let temp_file = NamedTempFile::new().unwrap();
-                        let writer = BufWriter::new(temp_file);
-                        let mut stream_writer = StreamWriter::new(writer, DefaultFramer);
-                        let mut small_builder = FlatBufferBuilder::with_capacity(1024);
-                        let mut medium_builder = FlatBufferBuilder::with_capacity(128 * 1024);
+            }
+            stream_writer.flush().unwrap();
+            black_box(stream_writer);
+        });
+    });
 
-                        for msg in &workload {
-                            match msg.size_hint() {
-                                s if s <= 1024 => {
-                                    small_builder.reset();
-                                    msg.serialize(&mut small_builder).unwrap();
-                                    stream_writer.write_finished(&mut small_builder).unwrap();
-                                }
-                                s if s <= 128 * 1024 => {
-                                    medium_builder.reset();
-                                    msg.serialize(&mut medium_builder).unwrap();
-                                    stream_writer.write_finished(&mut medium_builder).unwrap();
-                                }
-                                _ => {
-                                    let mut large_builder = FlatBufferBuilder::new();
-                                    msg.serialize(&mut large_builder).unwrap();
-                                    stream_writer.write_finished(&mut large_builder).unwrap();
-                                }
-                            }
-                        }
-                        stream_writer.flush().unwrap();
-                        black_box(stream_writer);
-                    });
+    group.bench_function("expert_mode_adaptive_tiered_buffers", |b| {
+        b.iter(|| {
+            let mut stream_writer = temp_file_writer();
+            let mut small_builder = FlatBufferBuilder::with_capacity(1024);
+            let mut medium_builder = FlatBufferBuilder::with_capacity(128 * 1024);
+
+            for msg in &workload {
+                match msg.size_hint() {
+                    s if s <= 1024 => {
+                        encode_and_write(&mut stream_writer, &mut small_builder, msg);
+                    }
+                    s if s <= 128 * 1024 => {
+                        encode_and_write(&mut stream_writer, &mut medium_builder, msg);
+                    }
+                    _ => {
+                        let mut large_builder = FlatBufferBuilder::new();
+                        encode_and_write(&mut stream_writer, &mut large_builder, msg);
+                    }
                 }
-            },
-        );
-    }
+            }
+            stream_writer.flush().unwrap();
+            black_box(stream_writer);
+        });
+    });
 
     group.finish();
 }
@@ -330,54 +239,34 @@ fn benchmark_sustained_performance(c: &mut Criterion) {
 
     let small_messages: Vec<_> = (0..1000).map(SmallMessage).collect();
     let large_payload = vec![0u8; 5 * 1024 * 1024];
-    let large_message = LargeMessage(&large_payload);
+    let large_message = BytesMessage(&large_payload);
     group.throughput(Throughput::Elements(small_messages.len() as u64));
 
-    let strategies = [
-        SustainedStrategy::BloatedBuilder,
-        SustainedStrategy::RightSizedBuilder,
-    ];
+    let mut bloated_builder = FlatBufferBuilder::new();
+    large_message.serialize(&mut bloated_builder).unwrap();
 
-    for strategy in strategies {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(strategy.as_str()),
-            &strategy,
-            |b, &strat| match strat {
-                SustainedStrategy::BloatedBuilder => {
-                    let mut bloated_builder = FlatBufferBuilder::new();
-                    large_message.serialize(&mut bloated_builder).unwrap();
+    group.bench_function("bloated_builder_after_5mib_burst", |b| {
+        b.iter(|| {
+            let mut stream_writer = temp_file_writer();
+            for msg in &small_messages {
+                encode_and_write(&mut stream_writer, &mut bloated_builder, msg);
+            }
+            stream_writer.flush().unwrap();
+            black_box(&stream_writer);
+        });
+    });
 
-                    b.iter(|| {
-                        let temp_file = NamedTempFile::new().unwrap();
-                        let writer = BufWriter::new(temp_file);
-                        let mut stream_writer = StreamWriter::new(writer, DefaultFramer);
-                        for msg in &small_messages {
-                            bloated_builder.reset();
-                            msg.serialize(&mut bloated_builder).unwrap();
-                            stream_writer.write_finished(&mut bloated_builder).unwrap();
-                        }
-                        stream_writer.flush().unwrap();
-                        black_box(&stream_writer);
-                    });
-                }
-                SustainedStrategy::RightSizedBuilder => {
-                    b.iter(|| {
-                        let temp_file = NamedTempFile::new().unwrap();
-                        let writer = BufWriter::new(temp_file);
-                        let mut stream_writer = StreamWriter::new(writer, DefaultFramer);
-                        let mut small_builder = FlatBufferBuilder::new();
-                        for msg in &small_messages {
-                            small_builder.reset();
-                            msg.serialize(&mut small_builder).unwrap();
-                            stream_writer.write_finished(&mut small_builder).unwrap();
-                        }
-                        stream_writer.flush().unwrap();
-                        black_box(&stream_writer);
-                    });
-                }
-            },
-        );
-    }
+    group.bench_function("right_sized_builder", |b| {
+        b.iter(|| {
+            let mut stream_writer = temp_file_writer();
+            let mut small_builder = FlatBufferBuilder::new();
+            for msg in &small_messages {
+                encode_and_write(&mut stream_writer, &mut small_builder, msg);
+            }
+            stream_writer.flush().unwrap();
+            black_box(&stream_writer);
+        });
+    });
 
     group.finish();
 }

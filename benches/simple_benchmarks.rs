@@ -31,13 +31,11 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    BoundedFramer, DefaultDeframer, DefaultFramer, Error, Result, SliceReader, StreamDeserialize,
-    StreamReader, StreamSerialize, StreamWriter,
+    BoundedFramer, DefaultDeframer, DefaultFramer, Error, Framer, Result, SliceReader,
+    StreamDeserialize, StreamReader, StreamSerialize, StreamWriter,
 };
-use std::io::{Cursor, Read, Write};
-
-#[cfg(feature = "comparative_bench")]
 use serde::{Deserialize, Serialize};
+use std::io::{Cursor, Read, Write};
 
 // --- Generated-Schema FlatBuffers Tables ---
 
@@ -176,15 +174,6 @@ impl<'a> StreamDeserialize<'a> for MinimalNumericRoot {
     }
 }
 
-impl<'a> StreamDeserialize<'a> for MinimalNumericTable<'a> {
-    type Root = MinimalNumericTable<'a>;
-
-    #[inline]
-    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
-        flatbuffers::root::<MinimalNumericTable<'a>>(payload).map_err(Error::from)
-    }
-}
-
 struct MinimalStringRoot;
 
 impl<'a> StreamDeserialize<'a> for MinimalStringRoot {
@@ -196,19 +185,9 @@ impl<'a> StreamDeserialize<'a> for MinimalStringRoot {
     }
 }
 
-impl<'a> StreamDeserialize<'a> for MinimalStringTable<'a> {
-    type Root = MinimalStringTable<'a>;
-
-    #[inline]
-    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
-        flatbuffers::root::<MinimalStringTable<'a>>(payload).map_err(Error::from)
-    }
-}
-
 // --- Data Shapes ---
 
-#[cfg_attr(feature = "comparative_bench", derive(Serialize, Deserialize))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 struct MinimalNumeric {
     a: u64,
     b: u64,
@@ -256,8 +235,7 @@ impl StreamSerialize for MinimalNumericTableRecord {
     }
 }
 
-#[cfg_attr(feature = "comparative_bench", derive(Serialize, Deserialize))]
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct MinimalString {
     s: String,
 }
@@ -302,483 +280,276 @@ impl StreamSerialize for MinimalStringTableRecord {
 
 const COUNT: usize = 100;
 
-fn make_minimal_numeric(count: usize) -> Vec<MinimalNumeric> {
-    (0..count as u64)
-        .map(|i| MinimalNumeric {
-            a: i + 1,
-            b: (i + 1).wrapping_mul(3),
-            c: (i + 1).wrapping_add(7),
-        })
-        .collect()
+trait SimpleBenchmarkCase: StreamSerialize + Serialize + for<'de> Deserialize<'de> {
+    type TableRecord: StreamSerialize;
+    type Root: for<'a> StreamDeserialize<'a>;
+    const SCRATCH_CAP: usize;
+
+    fn make_events(count: usize) -> Vec<Self>
+    where
+        Self: Sized;
+    fn to_table_record(&self) -> Self::TableRecord;
+    fn fold_event(&self, acc: u64) -> u64;
+    fn fold_root<'a>(acc: u64, root: <Self::Root as StreamDeserialize<'a>>::Root) -> u64;
 }
 
-fn make_minimal_string(count: usize) -> Vec<MinimalString> {
-    let s = "0123456789abcdef".to_string();
-    (0..count).map(|_| MinimalString { s: s.clone() }).collect()
-}
+impl SimpleBenchmarkCase for MinimalNumeric {
+    type TableRecord = MinimalNumericTableRecord;
+    type Root = MinimalNumericRoot;
+    const SCRATCH_CAP: usize = Self::LOGICAL_BYTES;
 
-// --- Simple Streams (Numeric): Write + Read Cycles ---
-
-fn bench_simple_numeric_write_read_cycle(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Simple Streams (Numeric)/write_read_cycle_100");
-    group.throughput(Throughput::Elements(COUNT as u64));
-    let events = make_minimal_numeric(COUNT);
-    let table_events: Vec<MinimalNumericTableRecord> = events
-        .iter()
-        .copied()
-        .map(MinimalNumericTableRecord)
-        .collect();
-    let expected_acc = events.iter().fold(0u64, |acc, e| {
-        MinimalNumeric::fold_fields(acc, e.a, e.b, e.c)
-    });
-
-    // Consumption model: borrowed_frame_only (32 B vector payload, 36 B wire frame)
-    group.bench_function("flatstream_default", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(count, COUNT);
-            black_box((buffer, count));
-        });
-    });
-
-    // Consumption model: borrowed_frame_only (bounded framer + deframer)
-    group.bench_function("flatstream_bounded", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(
-                    Cursor::new(&mut buffer),
-                    BoundedFramer::new(DefaultFramer, 1 << 30),
-                );
-                let mut builder = FlatBufferBuilder::new();
-                for e in &events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(
-                Cursor::new(&buffer),
-                DefaultDeframer::new().with_max_frame_len(1 << 30),
-            );
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(count, COUNT);
-            black_box((buffer, count));
-        });
-    });
-
-    // Consumption model: borrowed_fields_consumed (`StreamReader::process_typed` + `MinimalNumericTable`
-    // verification + reading `a, b, c`; 48 B table payload, 52 B wire frame)
-    group.bench_function("flatstream_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &table_events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalNumericRoot, _>(|root| {
-                    acc = MinimalNumeric::fold_fields(acc, root.a(), root.b(), root.c());
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: borrowed_fields_consumed (`SliceReader::process_typed` + `MinimalNumericTable`
-    // verification + reading `a, b, c`; 48 B table payload, 52 B wire frame)
-    group.bench_function("flatstream_slice_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &table_events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = SliceReader::new(&buffer, DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalNumericTable<'_>, _>(|root| {
-                    acc = MinimalNumeric::fold_fields(acc, root.a(), root.b(), root.c());
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`;
-    // 24 B payload, 28 B wire frame)
-    group.bench_function("bincode", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = bincode::serialize(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: MinimalNumeric = bincode::deserialize(&msg).unwrap();
-                acc = MinimalNumeric::fold_fields(acc, decoded.a, decoded.b, decoded.c);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize`
-    // over reused scratch `Vec<u8>`, consuming `a, b, c`; 24 B payload, 28 B wire frame)
-    group.bench_function("bincode_reused_buf", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let mut scratch = Vec::with_capacity(MinimalNumeric::LOGICAL_BYTES);
-            for e in &events {
-                scratch.clear();
-                bincode::serialize_into(&mut scratch, e).unwrap();
-                let len = scratch.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&scratch).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                scratch.resize(len, 0);
-                reader.read_exact(&mut scratch[..len]).unwrap();
-                let decoded: MinimalNumeric = bincode::deserialize(&scratch[..len]).unwrap();
-                acc = MinimalNumeric::fold_fields(acc, decoded.a, decoded.b, decoded.c);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`;
-    // ~29–35 B payload, ~33–39 B wire frame)
-    group.bench_function("serde_json", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = serde_json::to_vec(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: MinimalNumeric = serde_json::from_slice(&msg).unwrap();
-                acc = MinimalNumeric::fold_fields(acc, decoded.a, decoded.b, decoded.c);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    group.finish();
-}
-
-// --- Simple Streams (String16): Write + Read Cycles ---
-
-fn bench_simple_string_write_read_cycle(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Simple Streams (String16)/write_read_cycle_100");
-    group.throughput(Throughput::Elements(COUNT as u64));
-    let events = make_minimal_string(COUNT);
-    let table_events: Vec<MinimalStringTableRecord> = events
-        .iter()
-        .cloned()
-        .map(MinimalStringTableRecord)
-        .collect();
-    let expected_acc = events
-        .iter()
-        .fold(0u64, |acc, e| MinimalString::fold_str(acc, &e.s));
-
-    // Consumption model: borrowed_frame_only (24 B string-root payload, 28 B wire frame)
-    group.bench_function("flatstream_default", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(count, COUNT);
-            black_box((buffer, count));
-        });
-    });
-
-    // Consumption model: borrowed_frame_only (bounded framer + deframer)
-    group.bench_function("flatstream_bounded", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(
-                    Cursor::new(&mut buffer),
-                    BoundedFramer::new(DefaultFramer, 1 << 30),
-                );
-                let mut builder = FlatBufferBuilder::new();
-                for e in &events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(
-                Cursor::new(&buffer),
-                DefaultDeframer::new().with_max_frame_len(1 << 30),
-            );
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(count, COUNT);
-            black_box((buffer, count));
-        });
-    });
-
-    // Consumption model: borrowed_fields_consumed (`StreamReader::process_typed` + `MinimalStringTable`
-    // verification + zero-copy `&str` field access; 36 B table payload, 40 B wire frame)
-    group.bench_function("flatstream_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &table_events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalStringRoot, _>(|root| {
-                    acc = MinimalString::fold_str(acc, root.s().unwrap_or(""));
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: borrowed_fields_consumed (`SliceReader::process_typed` + `MinimalStringTable`
-    // verification + zero-copy `&str` field access; 36 B table payload, 40 B wire frame)
-    group.bench_function("flatstream_slice_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            {
-                let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-                let mut builder = FlatBufferBuilder::new();
-                for e in &table_events {
-                    builder.reset();
-                    flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-                    writer.write_finished(&mut builder).unwrap();
-                }
-            }
-            let mut reader = SliceReader::new(&buffer, DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalStringTable<'_>, _>(|root| {
-                    acc = MinimalString::fold_str(acc, root.s().unwrap_or(""));
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`
-    // allocating an owned `String` per message; 24 B payload, 28 B wire frame)
-    group.bench_function("bincode", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = bincode::serialize(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: MinimalString = bincode::deserialize(&msg).unwrap();
-                acc = MinimalString::fold_str(acc, &decoded.s);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize`
-    // reusing wire scratch buffer, still allocating owned `String` on decode)
-    group.bench_function("bincode_reused_buf", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let mut scratch = Vec::with_capacity(32);
-            for e in &events {
-                scratch.clear();
-                bincode::serialize_into(&mut scratch, e).unwrap();
-                let len = scratch.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&scratch).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                scratch.resize(len, 0);
-                reader.read_exact(&mut scratch[..len]).unwrap();
-                let decoded: MinimalString = bincode::deserialize(&scratch[..len]).unwrap();
-                acc = MinimalString::fold_str(acc, &decoded.s);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`
-    // allocating an owned `String` per message; 24 B payload, 28 B wire frame)
-    group.bench_function("serde_json", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            for e in &events {
-                let encoded = serde_json::to_vec(e).unwrap();
-                let len = encoded.len() as u32;
-                buffer.write_all(&len.to_le_bytes()).unwrap();
-                buffer.write_all(&encoded).unwrap();
-            }
-            let mut reader = Cursor::new(&buffer);
-            let mut len_bytes = [0u8; 4];
-            let mut acc = 0u64;
-            while reader.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut msg = vec![0u8; len];
-                reader.read_exact(&mut msg).unwrap();
-                let decoded: MinimalString = serde_json::from_slice(&msg).unwrap();
-                acc = MinimalString::fold_str(acc, &decoded.s);
-            }
-            assert_eq!(acc, expected_acc);
-            black_box((buffer, acc));
-        });
-    });
-
-    group.finish();
-}
-
-// --- Read-Only Deframer and Field-Access Isolation ---
-
-fn bench_simple_numeric_read_only(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Simple Streams (Numeric)/read_only_100");
-    group.throughput(Throughput::Elements(COUNT as u64));
-
-    let events = make_minimal_numeric(COUNT);
-    let expected_acc = events.iter().fold(0u64, |acc, e| {
-        MinimalNumeric::fold_fields(acc, e.a, e.b, e.c)
-    });
-
-    let mut vec_buffer = Vec::new();
-    {
-        let mut writer = StreamWriter::new(Cursor::new(&mut vec_buffer), DefaultFramer);
-        let mut builder = FlatBufferBuilder::new();
-        for e in &events {
-            builder.reset();
-            flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-            writer.write_finished(&mut builder).unwrap();
-        }
+    fn make_events(count: usize) -> Vec<Self> {
+        (0..count as u64)
+            .map(|i| Self {
+                a: i + 1,
+                b: (i + 1).wrapping_mul(3),
+                c: (i + 1).wrapping_add(7),
+            })
+            .collect()
     }
+
+    #[inline]
+    fn to_table_record(&self) -> Self::TableRecord {
+        MinimalNumericTableRecord(*self)
+    }
+
+    #[inline]
+    fn fold_event(&self, acc: u64) -> u64 {
+        Self::fold_fields(acc, self.a, self.b, self.c)
+    }
+
+    #[inline]
+    fn fold_root<'a>(acc: u64, root: MinimalNumericTable<'a>) -> u64 {
+        Self::fold_fields(acc, root.a(), root.b(), root.c())
+    }
+}
+
+impl SimpleBenchmarkCase for MinimalString {
+    type TableRecord = MinimalStringTableRecord;
+    type Root = MinimalStringRoot;
+    const SCRATCH_CAP: usize = 32;
+
+    fn make_events(count: usize) -> Vec<Self> {
+        let s = "0123456789abcdef".to_string();
+        (0..count).map(|_| Self { s: s.clone() }).collect()
+    }
+
+    #[inline]
+    fn to_table_record(&self) -> Self::TableRecord {
+        MinimalStringTableRecord(self.clone())
+    }
+
+    #[inline]
+    fn fold_event(&self, acc: u64) -> u64 {
+        Self::fold_str(acc, &self.s)
+    }
+
+    #[inline]
+    fn fold_root<'a>(acc: u64, root: MinimalStringTable<'a>) -> u64 {
+        Self::fold_str(acc, root.s().unwrap_or(""))
+    }
+}
+
+#[inline]
+fn write_all_finished<T: StreamSerialize, F: Framer>(
+    events: &[T],
+    framer: F,
+    buffer: &mut Vec<u8>,
+) {
+    let mut writer = StreamWriter::new(Cursor::new(buffer), framer);
+    let mut builder = FlatBufferBuilder::new();
+    for e in events {
+        builder.reset();
+        e.serialize(&mut builder).unwrap();
+        writer.write_finished(&mut builder).unwrap();
+    }
+}
+
+fn run_write_read_cycle_group<C: SimpleBenchmarkCase>(c: &mut Criterion, group_name: &str) {
+    let mut group = c.benchmark_group(group_name);
+    group.throughput(Throughput::Elements(COUNT as u64));
+    let events = C::make_events(COUNT);
+    let table_events: Vec<C::TableRecord> = events.iter().map(C::to_table_record).collect();
+    let expected_acc = events.iter().fold(0u64, |acc, e| e.fold_event(acc));
+
+    // Consumption model: borrowed_frame_only (default framer + deframer)
+    group.bench_function("flatstream_default", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            write_all_finished(&events, DefaultFramer, &mut buffer);
+            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
+            let mut count = 0;
+            reader
+                .process_all(|payload| {
+                    black_box(payload);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, COUNT);
+            black_box((buffer, count));
+        });
+    });
+
+    // Consumption model: borrowed_frame_only (bounded framer + deframer)
+    group.bench_function("flatstream_bounded", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            write_all_finished(
+                &events,
+                BoundedFramer::new(DefaultFramer, 1 << 30),
+                &mut buffer,
+            );
+            let mut reader = StreamReader::new(
+                Cursor::new(&buffer),
+                DefaultDeframer::new().with_max_frame_len(1 << 30),
+            );
+            let mut count = 0;
+            reader
+                .process_all(|payload| {
+                    black_box(payload);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, COUNT);
+            black_box((buffer, count));
+        });
+    });
+
+    // Consumption model: borrowed_fields_consumed (`StreamReader::process_typed` + table verification + field access)
+    group.bench_function("flatstream_table_verified_fields", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            write_all_finished(&table_events, DefaultFramer, &mut buffer);
+            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
+            let mut acc = 0u64;
+            reader
+                .process_typed::<C::Root, _>(|root| {
+                    acc = C::fold_root(acc, root);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box((buffer, acc));
+        });
+    });
+
+    // Consumption model: borrowed_fields_consumed (`SliceReader::process_typed` + table verification + field access)
+    group.bench_function("flatstream_slice_table_verified_fields", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            write_all_finished(&table_events, DefaultFramer, &mut buffer);
+            let mut reader = SliceReader::new(&buffer, DefaultDeframer::new());
+            let mut acc = 0u64;
+            reader
+                .process_typed::<C::Root, _>(|root| {
+                    acc = C::fold_root(acc, root);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box((buffer, acc));
+        });
+    });
+
+    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`)
+    group.bench_function("bincode", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            for e in &events {
+                let encoded = bincode::serialize(e).unwrap();
+                let len = encoded.len() as u32;
+                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer.write_all(&encoded).unwrap();
+            }
+            let mut reader = Cursor::new(&buffer);
+            let mut len_bytes = [0u8; 4];
+            let mut acc = 0u64;
+            while reader.read_exact(&mut len_bytes).is_ok() {
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                let mut msg = vec![0u8; len];
+                reader.read_exact(&mut msg).unwrap();
+                let decoded: C = bincode::deserialize(&msg).unwrap();
+                acc = decoded.fold_event(acc);
+            }
+            assert_eq!(acc, expected_acc);
+            black_box((buffer, acc));
+        });
+    });
+
+    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize` over reused scratch `Vec<u8>`)
+    group.bench_function("bincode_reused_buf", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut scratch = Vec::with_capacity(C::SCRATCH_CAP);
+            for e in &events {
+                scratch.clear();
+                bincode::serialize_into(&mut scratch, e).unwrap();
+                let len = scratch.len() as u32;
+                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer.write_all(&scratch).unwrap();
+            }
+            let mut reader = Cursor::new(&buffer);
+            let mut len_bytes = [0u8; 4];
+            let mut acc = 0u64;
+            while reader.read_exact(&mut len_bytes).is_ok() {
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                scratch.resize(len, 0);
+                reader.read_exact(&mut scratch[..len]).unwrap();
+                let decoded: C = bincode::deserialize(&scratch[..len]).unwrap();
+                acc = decoded.fold_event(acc);
+            }
+            assert_eq!(acc, expected_acc);
+            black_box((buffer, acc));
+        });
+    });
+
+    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`)
+    group.bench_function("serde_json", |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            for e in &events {
+                let encoded = serde_json::to_vec(e).unwrap();
+                let len = encoded.len() as u32;
+                buffer.write_all(&len.to_le_bytes()).unwrap();
+                buffer.write_all(&encoded).unwrap();
+            }
+            let mut reader = Cursor::new(&buffer);
+            let mut len_bytes = [0u8; 4];
+            let mut acc = 0u64;
+            while reader.read_exact(&mut len_bytes).is_ok() {
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                let mut msg = vec![0u8; len];
+                reader.read_exact(&mut msg).unwrap();
+                let decoded: C = serde_json::from_slice(&msg).unwrap();
+                acc = decoded.fold_event(acc);
+            }
+            assert_eq!(acc, expected_acc);
+            black_box((buffer, acc));
+        });
+    });
+
+    group.finish();
+}
+
+fn run_read_only_group<C: SimpleBenchmarkCase>(c: &mut Criterion, group_name: &str) {
+    let mut group = c.benchmark_group(group_name);
+    group.throughput(Throughput::Elements(COUNT as u64));
+
+    let events = C::make_events(COUNT);
+    let table_events: Vec<C::TableRecord> = events.iter().map(C::to_table_record).collect();
+    let expected_acc = events.iter().fold(0u64, |acc, e| e.fold_event(acc));
+
+    let mut raw_buffer = Vec::new();
+    write_all_finished(&events, DefaultFramer, &mut raw_buffer);
 
     let mut table_buffer = Vec::new();
-    {
-        let mut writer = StreamWriter::new(Cursor::new(&mut table_buffer), DefaultFramer);
-        let mut builder = FlatBufferBuilder::new();
-        for e in &events {
-            builder.reset();
-            MinimalNumericTableRecord(*e)
-                .serialize(&mut builder)
-                .unwrap();
-            writer.write_finished(&mut builder).unwrap();
-        }
-    }
+    write_all_finished(&table_events, DefaultFramer, &mut table_buffer);
 
     group.bench_function("default_deframer", |b| {
         b.iter(|| {
-            let mut reader = StreamReader::new(Cursor::new(&vec_buffer), DefaultDeframer::new());
+            let mut reader = StreamReader::new(Cursor::new(&raw_buffer), DefaultDeframer::new());
             let mut count = 0;
             reader
                 .process_all(|payload| {
@@ -794,7 +565,7 @@ fn bench_simple_numeric_read_only(c: &mut Criterion) {
     group.bench_function("bounded_deframer", |b| {
         b.iter(|| {
             let mut reader = StreamReader::new(
-                Cursor::new(&vec_buffer),
+                Cursor::new(&raw_buffer),
                 DefaultDeframer::new().with_max_frame_len(1 << 30),
             );
             let mut count = 0;
@@ -814,8 +585,8 @@ fn bench_simple_numeric_read_only(c: &mut Criterion) {
             let mut reader = StreamReader::new(Cursor::new(&table_buffer), DefaultDeframer::new());
             let mut acc = 0u64;
             reader
-                .process_typed::<MinimalNumericRoot, _>(|root| {
-                    acc = MinimalNumeric::fold_fields(acc, root.a(), root.b(), root.c());
+                .process_typed::<C::Root, _>(|root| {
+                    acc = C::fold_root(acc, root);
                     Ok(())
                 })
                 .unwrap();
@@ -829,8 +600,8 @@ fn bench_simple_numeric_read_only(c: &mut Criterion) {
             let mut reader = SliceReader::new(&table_buffer, DefaultDeframer::new());
             let mut acc = 0u64;
             reader
-                .process_typed::<MinimalNumericTable<'_>, _>(|root| {
-                    acc = MinimalNumeric::fold_fields(acc, root.a(), root.b(), root.c());
+                .process_typed::<C::Root, _>(|root| {
+                    acc = C::fold_root(acc, root);
                     Ok(())
                 })
                 .unwrap();
@@ -840,105 +611,28 @@ fn bench_simple_numeric_read_only(c: &mut Criterion) {
     });
 
     group.finish();
+}
+
+fn bench_simple_numeric_write_read_cycle(c: &mut Criterion) {
+    run_write_read_cycle_group::<MinimalNumeric>(
+        c,
+        "Simple Streams (Numeric)/write_read_cycle_100",
+    );
+}
+
+fn bench_simple_string_write_read_cycle(c: &mut Criterion) {
+    run_write_read_cycle_group::<MinimalString>(
+        c,
+        "Simple Streams (String16)/write_read_cycle_100",
+    );
+}
+
+fn bench_simple_numeric_read_only(c: &mut Criterion) {
+    run_read_only_group::<MinimalNumeric>(c, "Simple Streams (Numeric)/read_only_100");
 }
 
 fn bench_simple_string_read_only(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Simple Streams (String16)/read_only_100");
-    group.throughput(Throughput::Elements(COUNT as u64));
-
-    let events = make_minimal_string(COUNT);
-    let expected_acc = events
-        .iter()
-        .fold(0u64, |acc, e| MinimalString::fold_str(acc, &e.s));
-
-    let mut str_buffer = Vec::new();
-    {
-        let mut writer = StreamWriter::new(Cursor::new(&mut str_buffer), DefaultFramer);
-        let mut builder = FlatBufferBuilder::new();
-        for e in &events {
-            builder.reset();
-            flatstream::StreamSerialize::serialize(e, &mut builder).unwrap();
-            writer.write_finished(&mut builder).unwrap();
-        }
-    }
-
-    let mut table_buffer = Vec::new();
-    {
-        let mut writer = StreamWriter::new(Cursor::new(&mut table_buffer), DefaultFramer);
-        let mut builder = FlatBufferBuilder::new();
-        for e in &events {
-            builder.reset();
-            MinimalStringTableRecord(e.clone())
-                .serialize(&mut builder)
-                .unwrap();
-            writer.write_finished(&mut builder).unwrap();
-        }
-    }
-
-    group.bench_function("default_deframer", |b| {
-        b.iter(|| {
-            let mut reader = StreamReader::new(Cursor::new(&str_buffer), DefaultDeframer::new());
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    group.bench_function("bounded_deframer", |b| {
-        b.iter(|| {
-            let mut reader = StreamReader::new(
-                Cursor::new(&str_buffer),
-                DefaultDeframer::new().with_max_frame_len(1 << 30),
-            );
-            let mut count = 0;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            black_box(count);
-        });
-    });
-
-    group.bench_function("table_verified_fields", |b| {
-        b.iter(|| {
-            let mut reader = StreamReader::new(Cursor::new(&table_buffer), DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalStringRoot, _>(|root| {
-                    acc = MinimalString::fold_str(acc, root.s().unwrap_or(""));
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
-        });
-    });
-
-    group.bench_function("slice_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut reader = SliceReader::new(&table_buffer, DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<MinimalStringTable<'_>, _>(|root| {
-                    acc = MinimalString::fold_str(acc, root.s().unwrap_or(""));
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
-        });
-    });
-
-    group.finish();
+    run_read_only_group::<MinimalString>(c, "Simple Streams (String16)/read_only_100");
 }
 
 criterion_group!(

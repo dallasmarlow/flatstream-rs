@@ -342,6 +342,29 @@ fn prototype_bufread_full_probe<R: std::io::BufRead, C: Checksum>(
     prototype_bufread_header_probe(reader, buffer, checksum)
 }
 
+fn bench_bufread_arm(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: BenchmarkId,
+    wire: &[u8],
+    size: usize,
+    frames: usize,
+    mut step: impl FnMut(&mut std::io::BufReader<std::io::Cursor<&[u8]>>, &mut Vec<u8>) -> Option<usize>,
+) {
+    let mut buffer = vec![0u8; size];
+    group.bench_function(id, |b| {
+        b.iter(|| {
+            let mut src = std::io::BufReader::new(std::io::Cursor::new(black_box(wire)));
+            let mut n = 0usize;
+            while let Some(len) = step(&mut src, &mut buffer) {
+                black_box(&buffer[..len]);
+                n += 1;
+            }
+            assert_eq!(n, frames);
+            black_box(n)
+        });
+    });
+}
+
 fn bench_bufread_probe_scheme<F, D, C>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     framing: &str,
@@ -362,54 +385,35 @@ fn bench_bufread_probe_scheme<F, D, C>(
 
         // 1. Shipped two-call probe (`read_exact(&mut header[..1])` + `read_exact(&mut header[1..])`)
         // over `BufReader<Cursor<&[u8]>>`.
-        let mut buffer = vec![0u8; size];
-        group.bench_function(id("read_two_call_probe"), |b| {
-            b.iter(|| {
-                let mut src = std::io::BufReader::new(std::io::Cursor::new(black_box(&wire[..])));
-                let mut n = 0usize;
-                while let Some(len) = deframer.read_and_deframe(&mut src, &mut buffer).unwrap() {
-                    black_box(&buffer[..len]);
-                    n += 1;
-                }
-                assert_eq!(n, frames);
-                black_box(n)
-            });
-        });
+        bench_bufread_arm(
+            group,
+            id("read_two_call_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| deframer.read_and_deframe(src, buf).unwrap(),
+        );
 
         // 2. Prototype `BufRead::fill_buf()` header/EOF probe + `read_exact` payload
         // over `BufReader<Cursor<&[u8]>>`.
-        let mut buffer_hdr = vec![0u8; size];
-        group.bench_function(id("bufread_header_probe"), |b| {
-            b.iter(|| {
-                let mut src = std::io::BufReader::new(std::io::Cursor::new(black_box(&wire[..])));
-                let mut n = 0usize;
-                while let Some(len) =
-                    prototype_bufread_header_probe(&mut src, &mut buffer_hdr, &checksum).unwrap()
-                {
-                    black_box(&buffer_hdr[..len]);
-                    n += 1;
-                }
-                assert_eq!(n, frames);
-                black_box(n)
-            });
-        });
+        bench_bufread_arm(
+            group,
+            id("bufread_header_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| prototype_bufread_header_probe(src, buf, &checksum).unwrap(),
+        );
 
         // 3. Prototype `BufRead::fill_buf()` full-frame probe over `BufReader<Cursor<&[u8]>>`.
-        let mut buffer_full = vec![0u8; size];
-        group.bench_function(id("bufread_full_probe"), |b| {
-            b.iter(|| {
-                let mut src = std::io::BufReader::new(std::io::Cursor::new(black_box(&wire[..])));
-                let mut n = 0usize;
-                while let Some(len) =
-                    prototype_bufread_full_probe(&mut src, &mut buffer_full, &checksum).unwrap()
-                {
-                    black_box(&buffer_full[..len]);
-                    n += 1;
-                }
-                assert_eq!(n, frames);
-                black_box(n)
-            });
-        });
+        bench_bufread_arm(
+            group,
+            id("bufread_full_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| prototype_bufread_full_probe(src, buf, &checksum).unwrap(),
+        );
 
         // 4. Shipped `SliceReader` over `&wire[..]` (zero-copy borrowed slice reference).
         group.bench_function(id("slice_reader"), |b| {

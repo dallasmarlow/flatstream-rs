@@ -26,11 +26,14 @@
 // All FlatStream write paths use stack-staged input bytes (`[u8; 24]`) or direct
 // `FlatBufferBuilder` table slot pushes — never an incidental per-message `Vec`.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::measurement::WallTime;
+use criterion::{
+    black_box, criterion_group, criterion_main, BenchmarkGroup, Criterion, Throughput,
+};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    self as flatstream, DefaultDeframer, DefaultFramer, Error, Result, SliceReader,
-    StreamDeserialize, StreamReader, StreamSerialize, StreamWriter,
+    self as flatstream, DefaultDeframer, DefaultFramer, Deframer, Error, Framer, Result,
+    SliceReader, StreamDeserialize, StreamReader, StreamSerialize, StreamWriter,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
@@ -154,15 +157,6 @@ impl<'a> StreamDeserialize<'a> for TelemetryEventRoot {
     }
 }
 
-impl<'a> StreamDeserialize<'a> for TelemetryEventTable<'a> {
-    type Root = TelemetryEventTable<'a>;
-
-    #[inline]
-    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
-        flatbuffers::root::<TelemetryEventTable<'a>>(payload).map_err(Error::from)
-    }
-}
-
 // --- Common Data Structure ---
 
 /// Logical 24-byte telemetry record (`device_id: u64`, `timestamp: u64`, `value: f64`).
@@ -181,6 +175,11 @@ impl TelemetryEvent {
         acc.wrapping_add(device_id)
             .wrapping_add(timestamp)
             .wrapping_add(value.to_bits())
+    }
+
+    #[inline]
+    fn fold(self, acc: u64) -> u64 {
+        Self::fold_fields(acc, self.device_id, self.timestamp, self.value)
     }
 }
 
@@ -230,8 +229,7 @@ impl StreamSerialize for TelemetryTableRecord {
 fn make_events(count: usize) -> Vec<TelemetryEvent> {
     (0..count as u64)
         .map(|i| TelemetryEvent {
-            // Use non-zero device_id and value on every event so FlatBuffers table
-            // serialization always writes all three slots (48 B table payload).
+            // Non-zero fields ensure all three table slots are emitted (48 B table payload).
             device_id: (i % 1000) + 1,
             timestamp: 1_672_531_200 + i,
             value: (i + 1) as f64 * 1.5,
@@ -240,15 +238,12 @@ fn make_events(count: usize) -> Vec<TelemetryEvent> {
 }
 
 fn expected_field_checksum(events: &[TelemetryEvent]) -> u64 {
-    events.iter().fold(0u64, |acc, e| {
-        TelemetryEvent::fold_fields(acc, e.device_id, e.timestamp, e.value)
-    })
+    events.iter().fold(0u64, |acc, e| e.fold(acc))
 }
 
 fn verify_wire_sizes_and_parity(events: &[TelemetryEvent]) {
     let expected_acc = expected_field_checksum(events);
 
-    // 1. FlatStream vector payload wire size: 32 B payload + 4 B frame header = 36 B/frame
     let mut vec_buf = Vec::new();
     {
         let mut writer = StreamWriter::new(Cursor::new(&mut vec_buf), DefaultFramer);
@@ -258,7 +253,6 @@ fn verify_wire_sizes_and_parity(events: &[TelemetryEvent]) {
     }
     assert_eq!(vec_buf.len(), events.len() * 36);
 
-    // 2. FlatStream table payload wire size: 48 B payload + 4 B frame header = 52 B/frame
     let mut table_buf = Vec::new();
     {
         let mut writer = StreamWriter::new(Cursor::new(&mut table_buf), DefaultFramer);
@@ -283,9 +277,81 @@ fn verify_wire_sizes_and_parity(events: &[TelemetryEvent]) {
         .unwrap();
     assert_eq!(table_acc, expected_acc);
 
-    // 3. bincode wire size: 24 B payload + 4 B frame header = 28 B/frame
     let bincode_one = bincode::serialize(&events[0]).unwrap();
     assert_eq!(bincode_one.len(), TelemetryEvent::LOGICAL_BYTES);
+}
+
+fn bench_frame_only<F, D>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    name: &str,
+    events: &[TelemetryEvent],
+    framer: F,
+    deframer: D,
+) where
+    F: Framer + Copy,
+    D: Deframer + Copy,
+{
+    group.bench_function(name, |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
+            for event in events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
+            let mut seen = 0usize;
+            reader
+                .process_all(|payload| {
+                    black_box(payload);
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, events.len());
+            black_box(seen);
+        });
+    });
+}
+
+fn bench_table_verified<F, D>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    name: &str,
+    table_events: &[TelemetryTableRecord],
+    expected_acc: u64,
+    framer: F,
+    deframer: D,
+) where
+    F: Framer + Copy,
+    D: Deframer + Copy,
+{
+    group.bench_function(name, |b| {
+        b.iter(|| {
+            let mut buffer = Vec::new();
+            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
+            for event in table_events {
+                writer.write(event).unwrap();
+            }
+            black_box(&buffer);
+
+            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
+            let mut acc = 0u64;
+            reader
+                .process_typed::<TelemetryEventRoot, _>(|root| {
+                    acc = TelemetryEvent::fold_fields(
+                        acc,
+                        root.device_id(),
+                        root.timestamp(),
+                        root.value(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(acc, expected_acc);
+            black_box(acc);
+        });
+    });
 }
 
 fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
@@ -299,139 +365,51 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
     group.throughput(Throughput::Elements(count as u64));
 
     // --- 1. Workflow Baseline: Borrowed Frame Access (`borrowed_frame_only`) ---
-
-    // Logical: 24 B/msg | Serialized payload: 32 B/msg | Wire: 36 B/msg
-    // Consumption model: borrowed_frame_only (`&[u8]` slice handed to processor)
-    group.bench_function("flatstream_default", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut seen = 0usize;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    seen += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(seen, count);
-            black_box(seen);
-        });
-    });
+    bench_frame_only(
+        &mut group,
+        "flatstream_default",
+        &events,
+        DefaultFramer,
+        DefaultDeframer::new(),
+    );
 
     #[cfg(feature = "xxhash")]
-    group.bench_function("flatstream_xxhash64", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let framer = ChecksumFramer::new(XxHash64::new());
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let deframer = ChecksumDeframer::new(XxHash64::new());
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut seen = 0usize;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    seen += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(seen, count);
-            black_box(seen);
-        });
-    });
+    bench_frame_only(
+        &mut group,
+        "flatstream_xxhash64",
+        &events,
+        ChecksumFramer::new(XxHash64::new()),
+        ChecksumDeframer::new(XxHash64::new()),
+    );
 
     #[cfg(feature = "crc32")]
-    group.bench_function("flatstream_crc32", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let framer = ChecksumFramer::new(Crc32::new());
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let deframer = ChecksumDeframer::new(Crc32::new());
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut seen = 0usize;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    seen += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(seen, count);
-            black_box(seen);
-        });
-    });
+    bench_frame_only(
+        &mut group,
+        "flatstream_crc32",
+        &events,
+        ChecksumFramer::new(Crc32::new()),
+        ChecksumDeframer::new(Crc32::new()),
+    );
 
     #[cfg(feature = "crc16")]
-    group.bench_function("flatstream_crc16", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let framer = ChecksumFramer::new(Crc16::new());
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let deframer = ChecksumDeframer::new(Crc16::new());
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut seen = 0usize;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    seen += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(seen, count);
-            black_box(seen);
-        });
-    });
+    bench_frame_only(
+        &mut group,
+        "flatstream_crc16",
+        &events,
+        ChecksumFramer::new(Crc16::new()),
+        ChecksumDeframer::new(Crc16::new()),
+    );
 
     #[cfg(feature = "bumpalo")]
-    group.bench_function("flatstream_builder_reuse", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-            for event in &events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut seen = 0usize;
-            reader
-                .process_all(|payload| {
-                    black_box(payload);
-                    seen += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(seen, count);
-            black_box(seen);
-        });
-    });
+    bench_frame_only(
+        &mut group,
+        "flatstream_builder_reuse",
+        &events,
+        DefaultFramer,
+        DefaultDeframer::new(),
+    );
 
     // --- 2. Equal-Work Field Consumption (`borrowed_fields_consumed` vs `owned_fields_consumed`) ---
-
-    // Logical: 24 B/msg | Serialized payload: 32 B/msg (vector) | Wire: 36 B/msg
-    // Consumption model: borrowed_fields_consumed (verifies FlatBuffers `Vector<u8>` root and
-    // decodes all 3 fields from the 24-byte vector slice).
     group.bench_function("flatstream_default_fields_vector", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -459,39 +437,15 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
         });
     });
 
-    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table + vtable) | Wire: 52 B/msg
-    // Consumption model: borrowed_fields_consumed (`StreamReader::process_typed` + full FlatBuffers
-    // table `Verifier` + vtable accessors for `device_id`, `timestamp`, `value`).
-    group.bench_function("flatstream_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), DefaultFramer);
-            for event in &table_events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
+    bench_table_verified(
+        &mut group,
+        "flatstream_table_verified_fields",
+        &table_events,
+        expected_acc,
+        DefaultFramer,
+        DefaultDeframer::new(),
+    );
 
-            let mut reader = StreamReader::new(Cursor::new(&buffer), DefaultDeframer::new());
-            let mut acc = 0u64;
-            reader
-                .process_typed::<TelemetryEventRoot, _>(|root| {
-                    acc = TelemetryEvent::fold_fields(
-                        acc,
-                        root.device_id(),
-                        root.timestamp(),
-                        root.value(),
-                    );
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
-        });
-    });
-
-    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table + vtable) | Wire: 52 B/msg
-    // Consumption model: borrowed_fields_consumed (`SliceReader::process_typed` zero-copy slice
-    // deframing + full FlatBuffers table `Verifier` + vtable accessors for all 3 fields).
     group.bench_function("flatstream_slice_table_verified_fields", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -504,39 +458,6 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
             let mut reader = SliceReader::new(&buffer, DefaultDeframer::new());
             let mut acc = 0u64;
             reader
-                .process_typed::<TelemetryEventTable<'_>, _>(|root| {
-                    acc = TelemetryEvent::fold_fields(
-                        acc,
-                        root.device_id(),
-                        root.timestamp(),
-                        root.value(),
-                    );
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(acc, expected_acc);
-            black_box(acc);
-        });
-    });
-
-    // Logical: 24 B/msg | Serialized payload: 48 B/msg (FlatBuffers Table) | Wire: 56 B/msg (CRC-32)
-    // Consumption model: borrowed_fields_consumed (CRC-32 checksum + `StreamReader::process_typed`
-    // + full FlatBuffers table `Verifier` + vtable accessors for all 3 fields).
-    #[cfg(feature = "crc32")]
-    group.bench_function("flatstream_crc32_table_verified_fields", |b| {
-        b.iter(|| {
-            let mut buffer = Vec::new();
-            let framer = ChecksumFramer::new(Crc32::new());
-            let mut writer = StreamWriter::new(Cursor::new(&mut buffer), framer);
-            for event in &table_events {
-                writer.write(event).unwrap();
-            }
-            black_box(&buffer);
-
-            let deframer = ChecksumDeframer::new(Crc32::new());
-            let mut reader = StreamReader::new(Cursor::new(&buffer), deframer);
-            let mut acc = 0u64;
-            reader
                 .process_typed::<TelemetryEventRoot, _>(|root| {
                     acc = TelemetryEvent::fold_fields(
                         acc,
@@ -552,9 +473,16 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
         });
     });
 
-    // Logical: 24 B/msg | Serialized payload: 24 B/msg | Wire: 28 B/msg
-    // Consumption model: owned_fields_consumed (`bincode::serialize` + `bincode::deserialize`
-    // with per-message `Vec` buffer, consuming all 3 fields).
+    #[cfg(feature = "crc32")]
+    bench_table_verified(
+        &mut group,
+        "flatstream_crc32_table_verified_fields",
+        &table_events,
+        expected_acc,
+        ChecksumFramer::new(Crc32::new()),
+        ChecksumDeframer::new(Crc32::new()),
+    );
+
     group.bench_function("bincode", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -574,22 +502,13 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
                 let mut message_buf = vec![0u8; len];
                 reader.read_exact(&mut message_buf).unwrap();
                 let decoded: TelemetryEvent = bincode::deserialize(&message_buf).unwrap();
-                acc = TelemetryEvent::fold_fields(
-                    acc,
-                    decoded.device_id,
-                    decoded.timestamp,
-                    decoded.value,
-                );
+                acc = decoded.fold(acc);
             }
             assert_eq!(acc, expected_acc);
             black_box(acc);
         });
     });
 
-    // Logical: 24 B/msg | Serialized payload: 24 B/msg | Wire: 28 B/msg
-    // Consumption model: owned_fields_consumed (`bincode::serialize_into` + `bincode::deserialize`
-    // reusing a single scratch `Vec<u8>` on both write and read so `bincode` pays zero
-    // per-message heap allocations, consuming all 3 fields).
     group.bench_function("bincode_reused_buf", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -611,21 +530,13 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
                 scratch.resize(len, 0);
                 reader.read_exact(&mut scratch[..len]).unwrap();
                 let decoded: TelemetryEvent = bincode::deserialize(&scratch[..len]).unwrap();
-                acc = TelemetryEvent::fold_fields(
-                    acc,
-                    decoded.device_id,
-                    decoded.timestamp,
-                    decoded.value,
-                );
+                acc = decoded.fold(acc);
             }
             assert_eq!(acc, expected_acc);
             black_box(acc);
         });
     });
 
-    // Logical: 24 B/msg | Serialized payload: ~58–65 B/msg (JSON) | Wire: ~62–69 B/msg
-    // Consumption model: owned_fields_consumed (`serde_json::to_vec` + `serde_json::from_slice`,
-    // consuming all 3 fields).
     group.bench_function("serde_json", |b| {
         b.iter(|| {
             let mut buffer = Vec::new();
@@ -645,12 +556,7 @@ fn run_comparative_group(c: &mut Criterion, group_name: &str, count: usize) {
                 let mut message_buf = vec![0u8; len];
                 reader.read_exact(&mut message_buf).unwrap();
                 let decoded: TelemetryEvent = serde_json::from_slice(&message_buf).unwrap();
-                acc = TelemetryEvent::fold_fields(
-                    acc,
-                    decoded.device_id,
-                    decoded.timestamp,
-                    decoded.value,
-                );
+                acc = decoded.fold(acc);
             }
             assert_eq!(acc, expected_acc);
             black_box(acc);

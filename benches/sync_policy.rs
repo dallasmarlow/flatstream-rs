@@ -66,6 +66,13 @@ fn finished_builder() -> FlatBufferBuilder<'static> {
     builder
 }
 
+fn sync_not_due(records: usize) -> SyncEveryNFrames {
+    SyncEveryNFrames::new(
+        NonZeroU64::new((records + 1) as u64).unwrap(),
+        SyncMode::Data,
+    )
+}
+
 fn sync_policy_dispatch(c: &mut Criterion) {
     let mut group = c.benchmark_group("Sync Policy Dispatch");
     group.throughput(Throughput::Elements(DISPATCH_RECORDS as u64));
@@ -82,42 +89,31 @@ fn sync_policy_dispatch(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("static_policy_not_due", |b| {
-        b.iter(|| {
-            let sink = DurableVec::with_capacity(DISPATCH_RECORDS * 128);
-            let policy = SyncEveryNFrames::new(
-                NonZeroU64::new((DISPATCH_RECORDS + 1) as u64).unwrap(),
-                SyncMode::Data,
-            );
-            let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(policy);
-            for _ in 0..DISPATCH_RECORDS {
-                writer.write_finished(&mut builder).unwrap();
-            }
-            let sink = writer.into_inner();
-            black_box((sink.bytes.len(), sink.syncs));
+    for (name, policy_records) in [
+        ("static_policy_not_due", DISPATCH_RECORDS + 1),
+        ("static_policy_one_checkpoint", DISPATCH_RECORDS),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let sink = DurableVec::with_capacity(DISPATCH_RECORDS * 128);
+                let policy = SyncEveryNFrames::new(
+                    NonZeroU64::new(policy_records as u64).unwrap(),
+                    SyncMode::Data,
+                );
+                let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(policy);
+                for _ in 0..DISPATCH_RECORDS {
+                    writer.write_finished(&mut builder).unwrap();
+                }
+                let sink = writer.into_inner();
+                black_box((sink.bytes.len(), sink.syncs));
+            });
         });
-    });
+    }
 
     group.bench_function("static_interval_not_due", |b| {
         b.iter(|| {
             let sink = DurableVec::with_capacity(DISPATCH_RECORDS * 128);
             let policy = SyncEveryInterval::new(Duration::from_secs(60), SyncMode::Data);
-            let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(policy);
-            for _ in 0..DISPATCH_RECORDS {
-                writer.write_finished(&mut builder).unwrap();
-            }
-            let sink = writer.into_inner();
-            black_box((sink.bytes.len(), sink.syncs));
-        });
-    });
-
-    group.bench_function("static_policy_one_checkpoint", |b| {
-        b.iter(|| {
-            let sink = DurableVec::with_capacity(DISPATCH_RECORDS * 128);
-            let policy = SyncEveryNFrames::new(
-                NonZeroU64::new(DISPATCH_RECORDS as u64).unwrap(),
-                SyncMode::Data,
-            );
             let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(policy);
             for _ in 0..DISPATCH_RECORDS {
                 writer.write_finished(&mut builder).unwrap();
@@ -177,6 +173,28 @@ impl StreamSerialize for BatchRecord {
     }
 }
 
+#[inline]
+fn observe_batch_sync<W: Write + Durable, F: Framer, P: SyncPolicy>(
+    writer: &mut StreamWriter<W, F>,
+    sync_policy: &mut P,
+    batch_start: u64,
+    batch_end: u64,
+) -> flatstream::Result<()> {
+    let info = SyncInfo {
+        frame_start: batch_start,
+        wire_len: batch_end - batch_start,
+        frame_end: batch_end,
+    };
+    if let Some(mode) = sync_policy.observe(info) {
+        match mode {
+            SyncMode::Data => writer.sync_data()?,
+            SyncMode::All => writer.sync_all()?,
+        };
+        sync_policy.on_synced(mode, batch_end);
+    }
+    Ok(())
+}
+
 /// Prototype `write_batch` for Simple Mode: writes each item in `batch` through
 /// the real `StreamWriter` framing + `CountingWriter` path, and consults
 /// `MemoryPolicy` and `SyncPolicy` once at the end of the batch rather than on
@@ -209,23 +227,7 @@ where
     if cap > baseline_capacity && memory_policy.should_reset(last_len, cap).is_some() {
         *builder = FlatBufferBuilder::with_capacity(baseline_capacity);
     }
-    let info = SyncInfo {
-        frame_start: batch_start,
-        wire_len: batch_end - batch_start,
-        frame_end: batch_end,
-    };
-    if let Some(mode) = sync_policy.observe(info) {
-        match mode {
-            SyncMode::Data => {
-                writer.sync_data()?;
-            }
-            SyncMode::All => {
-                writer.sync_all()?;
-            }
-        }
-        sync_policy.on_synced(mode, batch_end);
-    }
-    Ok(())
+    observe_batch_sync(writer, sync_policy, batch_start, batch_end)
 }
 
 /// Prototype `write_batch_finished` for Expert Mode: writes each prebuilt
@@ -248,23 +250,7 @@ where
         writer.write_finished(builder)?;
     }
     let batch_end = writer.bytes_written();
-    let info = SyncInfo {
-        frame_start: batch_start,
-        wire_len: batch_end - batch_start,
-        frame_end: batch_end,
-    };
-    if let Some(mode) = sync_policy.observe(info) {
-        match mode {
-            SyncMode::Data => {
-                writer.sync_data()?;
-            }
-            SyncMode::All => {
-                writer.sync_all()?;
-            }
-        }
-        sync_policy.on_synced(mode, batch_end);
-    }
-    Ok(())
+    observe_batch_sync(writer, sync_policy, batch_start, batch_end)
 }
 
 fn write_batch_adjudication(c: &mut Criterion) {
@@ -280,14 +266,10 @@ fn write_batch_adjudication(c: &mut Criterion) {
     group.bench_function("simple_per_message_policies", |b| {
         b.iter(|| {
             let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-            let sync_policy = SyncEveryNFrames::new(
-                NonZeroU64::new((BATCH_TOTAL_RECORDS + 1) as u64).unwrap(),
-                SyncMode::Data,
-            );
             let mem_policy = AdaptiveWatermarkPolicy::new(4, 5).with_baseline(16 * 1024);
             let mut writer = StreamWriter::new(sink, DefaultFramer)
                 .with_memory_policy(mem_policy)
-                .with_sync_policy(sync_policy);
+                .with_sync_policy(sync_not_due(BATCH_TOTAL_RECORDS));
             for rec in &records {
                 writer.write(rec).unwrap();
             }
@@ -299,11 +281,8 @@ fn write_batch_adjudication(c: &mut Criterion) {
     group.bench_function("expert_per_message_frame_policy", |b| {
         b.iter(|| {
             let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
-            let sync_policy = SyncEveryNFrames::new(
-                NonZeroU64::new((BATCH_TOTAL_RECORDS + 1) as u64).unwrap(),
-                SyncMode::Data,
-            );
-            let mut writer = StreamWriter::new(sink, DefaultFramer).with_sync_policy(sync_policy);
+            let mut writer = StreamWriter::new(sink, DefaultFramer)
+                .with_sync_policy(sync_not_due(BATCH_TOTAL_RECORDS));
             for _ in 0..BATCH_TOTAL_RECORDS {
                 writer.write_finished(&mut builder).unwrap();
             }
@@ -334,10 +313,7 @@ fn write_batch_adjudication(c: &mut Criterion) {
                     let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
                     let mut writer = StreamWriter::new(sink, DefaultFramer);
                     let mut bldr = FlatBufferBuilder::new();
-                    let mut sync_policy = SyncEveryNFrames::new(
-                        NonZeroU64::new((BATCH_TOTAL_RECORDS + 1) as u64).unwrap(),
-                        SyncMode::Data,
-                    );
+                    let mut sync_policy = sync_not_due(BATCH_TOTAL_RECORDS);
                     let mut mem_policy =
                         AdaptiveWatermarkPolicy::new(4, 5).with_baseline(16 * 1024);
                     for chunk in records.chunks(batch_size) {
@@ -363,10 +339,7 @@ fn write_batch_adjudication(c: &mut Criterion) {
                 b.iter(|| {
                     let sink = DurableVec::with_capacity(BATCH_TOTAL_RECORDS * 128);
                     let mut writer = StreamWriter::new(sink, DefaultFramer);
-                    let mut sync_policy = SyncEveryNFrames::new(
-                        NonZeroU64::new((BATCH_TOTAL_RECORDS + 1) as u64).unwrap(),
-                        SyncMode::Data,
-                    );
+                    let mut sync_policy = sync_not_due(BATCH_TOTAL_RECORDS);
                     for _ in (0..BATCH_TOTAL_RECORDS).step_by(batch_size) {
                         prototype_write_batch_expert(
                             &mut writer,
