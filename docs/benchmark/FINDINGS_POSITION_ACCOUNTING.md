@@ -140,10 +140,10 @@ All counts below are from the same pinned run
   per frame, confirming Hypothesis 3 on the writer path.
 - **Why the writer delta is ~69 instructions/frame (vs ~1–2 in the pre-hardening
   A2 prototype):** Final writer hardening added `reject_if_poisoned()` on entry,
-  `CountingWriter::remaining_bytes()` (`u64::MAX - self.bytes_written`) overflow
-  clamping before forwarding vectored slices, checked `record_accepted` byte
-  accounting, partial-write poisoning checks (`accepted == 0`), and static
-  `NoSync`/`NoPostWriteObserver` completion hooks.
+  `CountingWriter` remaining-bytes clamping (`u64::MAX - self.count`) before
+  forwarding scalar/vectored writes, checked `record_accepted` byte accounting,
+  partial-write and overflow poisoning checks (`bytes_accepted != 0 || self.writer.position_overflowed`),
+  and static `NoSync`/`NoPostWriteObserver` completion hooks.
 - **Incremental receipt consumption cost:** Consuming `FrameReceipt` adds 205
   instructions (**+2.05/frame**) on default framing and 201 instructions
   (**+2.01/frame**) on CRC-32 framing beyond the discarded-receipt path,

@@ -8,28 +8,41 @@
 //! lifecycle state ([`SegmentState::Active`] vs. [`SegmentState::Sealed`]).
 //!
 //! Callers must validate the manifest against their expected strategy and schema
-//! generation ([`Manifest::verify_strategy`] or [`SegmentEntry::verify_strategy`])
-//! *before* constructing a reader or running recovery on any segment file.
+//! generation ([`Manifest::verify_strategy`], or [`Manifest::verify_defaults`]
+//! paired with per-segment [`SegmentEntry::verify_strategy`]) *before*
+//! constructing a reader or running recovery on any segment file.
 //!
-//! Scope and recovery boundary: [`SegmentEntry::recover_segment_file`] applies
-//! [`recover_file`] only after verifying the entry's strategy and schema
-//! generation. Only an [`SegmentState::Active`] segment may truncate a
-//! [`RecoveryEnd::TornTail`] (and `sync_all`s the truncation before returning).
-//! A [`SegmentState::Sealed`] segment is immutable: its on-disk `byte_len`,
-//! `content_hash`, `CleanEof`, and optional `frame_count` are verified, and a
-//! torn or mismatched file is rejected without ever truncating.
+//! Scope, lifecycle, and recovery boundary:
+//! - [`Manifest::seal_segment_file`] computes a segment's final `byte_len` and
+//!   whole-file CRC-32/ISO-HDLC `content_hash` and transitions it from
+//!   [`SegmentState::Active`] to [`SegmentState::Sealed`];
+//!   [`Manifest::remove_segment`] retires old segments (for example during
+//!   storage-budget enforcement).
+//! - [`Manifest::write_to_dir`] and [`Manifest::update_in_dir`] persist updates
+//!   crash-safely via sibling `MANIFEST.tmp` → `File::sync_all()` → atomic
+//!   `rename` → [`sync_dir`] (which calls `File::open(dir)?.sync_all()` on Unix
+//!   and is a documented best-effort no-op on non-Unix after file-level
+//!   `sync_all` + `rename`).
+//! - [`SegmentEntry::recover_segment_file`] verifies the entry's strategy and
+//!   schema generation before opening the segment file. Only an
+//!   [`SegmentState::Active`] segment runs [`recover_file`] and may truncate a
+//!   [`RecoveryEnd::TornTail`] (calling `File::sync_all()` before returning). A
+//!   [`SegmentState::Sealed`] segment is immutable: its on-disk `byte_len`,
+//!   `content_hash`, `CleanEof`, and optional `frame_count` are verified in a
+//!   single streaming read pass, and a torn or mismatched file is rejected
+//!   without ever truncating.
 
 use crate::checksum::Checksum;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::framing::{
     BoundedFramer, ChecksumDeframer, ChecksumFramer, DefaultDeframer, DefaultFramer, Deframer,
     Framer, ObserverDeframer, ObserverFramer, ValidatingDeframer, ValidatingFramer,
 };
-use crate::recover::{recover_file, RecoveryEnd, RecoveryReport};
+use crate::recover::{recover, recover_file, RecoveryEnd, RecoveryReport};
 use crate::validation::Validator;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Default file name for a journal directory's committed manifest.
@@ -103,29 +116,84 @@ pub fn compute_slice_digest(bytes: &[u8]) -> u64 {
     u64::from(crc32_iso_hdlc_update(0, bytes))
 }
 
-/// Streams `path` through a stack buffer and returns `(byte_len, content_hash)`.
-pub fn compute_file_digest(path: &Path) -> Result<(u64, u64)> {
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 64 * 1024];
-    let (mut crc, mut total) = (0u32, 0u64);
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => return Ok((total, u64::from(crc))),
-            Ok(n) => {
-                crc = crc32_iso_hdlc_update(crc, &buf[..n]);
-                total = total
-                    .checked_add(n as u64)
-                    .ok_or_else(|| Error::invalid_frame("segment file length overflows u64"))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+struct Crc32Reader<R> {
+    inner: R,
+    crc: u32,
+    bytes_read: u64,
+    overflowed: bool,
+}
+
+impl<R: Read> Crc32Reader<R> {
+    #[inline]
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            crc: 0,
+            bytes_read: 0,
+            overflowed: false,
         }
+    }
+
+    fn finish_to_eof(mut self) -> Result<(u64, u64)> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if self.overflowed {
+            return Err(Error::invalid_frame("segment file length overflows u64"));
+        }
+        Ok((self.bytes_read, u64::from(self.crc)))
     }
 }
 
-/// Synchronizes directory entries so file creation, deletion, and rename within
-/// `dir` survive power loss. Implemented on Unix via `File::open(dir)?.sync_all()`;
-/// returns `ErrorKind::Unsupported` elsewhere rather than silently claiming durability.
+impl<R: Read> Read for Crc32Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.crc = crc32_iso_hdlc_update(self.crc, &buf[..n]);
+        match self.bytes_read.checked_add(n as u64) {
+            Some(total) => self.bytes_read = total,
+            None => self.overflowed = true,
+        }
+        Ok(n)
+    }
+}
+
+/// Streams `path` through a stack buffer and returns `(byte_len, content_hash)`.
+pub fn compute_file_digest(path: &Path) -> Result<(u64, u64)> {
+    Crc32Reader::new(File::open(path)?).finish_to_eof()
+}
+
+fn verify_sealed_digest(
+    expected_len: u64,
+    expected_hash: u64,
+    actual_len: u64,
+    actual_hash: u64,
+) -> Result<()> {
+    if actual_len != expected_len {
+        return Err(Error::invalid_frame_with(
+            "sealed segment byte length does not match manifest",
+            usize::try_from(actual_len).ok(),
+            None,
+            usize::try_from(expected_len).ok(),
+        ));
+    }
+    if actual_hash != expected_hash {
+        return Err(Error::checksum_mismatch(expected_hash, actual_hash));
+    }
+    Ok(())
+}
+
+/// Synchronizes directory entries on Unix (`File::open(dir)?.sync_all()`) so
+/// file creation, deletion, and rename within `dir` survive power loss.
+///
+/// On non-Unix platforms (including Windows, where directory handles cannot be
+/// opened via `File::open` for `FlushFileBuffers`), this is a no-op after
+/// file-level `File::sync_all()` and `std::fs::rename`.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -135,17 +203,10 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
             dir
         };
         File::open(target)?.sync_all()?;
-        Ok(())
     }
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "directory synchronization is unsupported on this platform",
-        )
-        .into())
-    }
+    let _ = dir;
+    Ok(())
 }
 
 // ---
@@ -154,8 +215,13 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 
 /// Per-frame checksum algorithm identifier recorded in a [`Manifest`].
 ///
-/// IDs `0..=3` are built-in (`docs/WIRE_FORMAT_SPEC.md` §5), `4..=127` are
-/// reserved and rejected, and `128..=255` are application-private (`Custom`).
+/// Canonical identifier table (`docs/WIRE_FORMAT_SPEC.md` §5):
+/// - `0` = [`ChecksumAlgoId::None`] (`checksum_width = 0`)
+/// - `1` = [`ChecksumAlgoId::XxHash64`] (`checksum_width = 8`)
+/// - `2` = [`ChecksumAlgoId::Crc32`] (`checksum_width = 4`)
+/// - `3` = [`ChecksumAlgoId::Crc16`] (`checksum_width = 2`)
+/// - `4..=127` = reserved (rejected on decode and validation)
+/// - `128..=255` = [`ChecksumAlgoId::Custom`] (application-private, `checksum_width <= 8`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChecksumAlgoId {
     /// No per-frame checksum (`width = 0`).
@@ -586,24 +652,24 @@ impl SegmentEntry {
             content_hash,
         } = self.state
         {
-            let (actual_len, actual_hash) = compute_file_digest(&self.file_path(dir))?;
-            if actual_len != byte_len {
+            let file = File::open(self.file_path(dir))?;
+            let meta_len = file.metadata()?.len();
+            if meta_len != byte_len {
                 return Err(Error::invalid_frame_with(
                     "sealed segment byte length does not match manifest",
-                    usize::try_from(actual_len).ok(),
+                    usize::try_from(meta_len).ok(),
                     None,
                     usize::try_from(byte_len).ok(),
                 ));
             }
-            if actual_hash != content_hash {
-                return Err(Error::checksum_mismatch(content_hash, actual_hash));
-            }
+            let (actual_len, actual_hash) = Crc32Reader::new(file).finish_to_eof()?;
+            verify_sealed_digest(byte_len, content_hash, actual_len, actual_hash)?;
         }
         Ok(())
     }
 
     /// Validates strategy and schema generation *before* opening the segment file, then:
-    /// - for [`SegmentState::Sealed`], verifies `byte_len`, `content_hash`, `CleanEof`, and `frame_count` without ever truncating;
+    /// - for [`SegmentState::Sealed`], verifies `byte_len`, `content_hash`, `CleanEof`, and `frame_count` in a single streaming read pass without ever truncating;
     /// - for [`SegmentState::Active`], runs [`recover_file`] and truncates + `sync_all()` on [`RecoveryEnd::TornTail`].
     pub fn recover_segment_file<D: Deframer + HasFramingProfile>(
         &self,
@@ -617,10 +683,28 @@ impl SegmentEntry {
         self.verify_strategy(&deframer, expected_schema_generation)?;
         let path = self.file_path(dir);
         match self.state {
-            SegmentState::Sealed { byte_len, .. } => {
-                self.verify_sealed_file(dir)?;
-                let mut file = File::open(&path)?;
-                let report = recover_file(&mut file, deframer)?;
+            SegmentState::Sealed {
+                byte_len,
+                content_hash,
+            } => {
+                let file = File::open(&path)?;
+                let meta_len = file.metadata()?.len();
+                if meta_len != byte_len {
+                    return Err(Error::invalid_frame_with(
+                        "sealed segment byte length does not match manifest",
+                        usize::try_from(meta_len).ok(),
+                        None,
+                        usize::try_from(byte_len).ok(),
+                    ));
+                }
+                let mut reader = BufReader::with_capacity(64 * 1024, Crc32Reader::new(file));
+                let recover_res = match recover(&mut reader, deframer) {
+                    Err(e) if matches!(e.kind(), ErrorKind::Io(_)) => return Err(e),
+                    other => other,
+                };
+                let (actual_len, actual_hash) = reader.into_inner().finish_to_eof()?;
+                verify_sealed_digest(byte_len, content_hash, actual_len, actual_hash)?;
+                let report = recover_res?;
                 if report.end != RecoveryEnd::CleanEof || report.last_good_offset != byte_len {
                     return Err(Error::invalid_frame(
                         "torn frame inside sealed segment; sealed segments are never truncated",
@@ -745,10 +829,15 @@ impl Manifest {
     }
 
     /// Validates `segment_id`'s entry, computes `(byte_len, content_hash)` from its file in `dir`, and seals it.
+    ///
+    /// Returns [`ErrorKind::InvalidFrame`] if `segment_id` is not present or is already [`SegmentState::Sealed`].
     pub fn seal_segment_file(&mut self, dir: &Path, segment_id: u64) -> Result<&mut SegmentEntry> {
         let entry = self
             .segment_mut(segment_id)
             .ok_or_else(|| Error::invalid_frame("segment_id not found in manifest"))?;
+        if !matches!(entry.state, SegmentState::Active) {
+            return Err(Error::invalid_frame("manifest: segment is already sealed"));
+        }
         entry.validate()?;
         let (byte_len, content_hash) = compute_file_digest(&entry.file_path(dir))?;
         entry.state = SegmentState::Sealed {
@@ -769,6 +858,15 @@ impl Manifest {
         self.segments
             .iter_mut()
             .find(|e| e.segment_id == segment_id)
+    }
+
+    /// Removes and returns the segment entry with `segment_id`, if present.
+    pub fn remove_segment(&mut self, segment_id: u64) -> Option<SegmentEntry> {
+        let idx = self
+            .segments
+            .iter()
+            .position(|e| e.segment_id == segment_id)?;
+        Some(self.segments.remove(idx))
     }
 
     /// Validates all structural invariants of this manifest and all contained segment entries.
@@ -805,8 +903,15 @@ impl Manifest {
         Ok(())
     }
 
-    /// Validates this manifest and checks that `app_id`, framing profiles, and schema generations match `strategy`.
-    pub fn verify_strategy<S: HasFramingProfile + ?Sized>(
+    /// Validates this manifest (including structural invariants of all contained segments)
+    /// and checks that `app_id`, `default_framing`, and `default_schema_generation` match
+    /// `strategy` and `expected_schema_generation`.
+    ///
+    /// Use this method for multi-generation segment sets where historical sealed segments
+    /// retain an older `framing` or `schema_generation`; each segment must then be
+    /// verified with [`SegmentEntry::verify_strategy`] or [`SegmentEntry::recover_segment_file`]
+    /// before reading. For homogeneous segment sets, prefer [`Manifest::verify_strategy`].
+    pub fn verify_defaults<S: HasFramingProfile + ?Sized>(
         &self,
         expected_app_id: &str,
         strategy: &S,
@@ -822,6 +927,23 @@ impl Manifest {
                 "manifest default_schema_generation mismatch",
             ));
         }
+        Ok(())
+    }
+
+    /// Validates this manifest and checks that `app_id`, `default_framing`,
+    /// `default_schema_generation`, and every segment in `self.segments` match
+    /// `strategy` and `expected_schema_generation`.
+    ///
+    /// For multi-generation segment sets where older sealed segments use a prior
+    /// `framing` or `schema_generation`, use [`Manifest::verify_defaults`] paired
+    /// with per-segment [`SegmentEntry::verify_strategy`] or [`SegmentEntry::recover_segment_file`].
+    pub fn verify_strategy<S: HasFramingProfile + ?Sized>(
+        &self,
+        expected_app_id: &str,
+        strategy: &S,
+        expected_schema_generation: u32,
+    ) -> Result<()> {
+        self.verify_defaults(expected_app_id, strategy, expected_schema_generation)?;
         for entry in &self.segments {
             entry.verify_strategy(strategy, expected_schema_generation)?;
         }

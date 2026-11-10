@@ -12,8 +12,8 @@
 >
 > Current, reproducible measurements live in `docs/benchmark/`, each with its
 > machine, toolchain, command, and threats-to-validity recorded. Releases from
-> v2.8 onward are documented in
-> `docs/DESIGN_v2_8.md` and its successors rather than here.
+> v2.8 onward are documented in `docs/DESIGN_v2_8.md`, `docs/DESIGN_v2_9.md`,
+> and their successors rather than here.
 
 ## Overview
 

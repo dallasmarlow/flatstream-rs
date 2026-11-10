@@ -1,4 +1,6 @@
-//! Defines the framing and deframing strategies for the byte stream.
+//! Framing ([`Framer`]) and deframing ([`Deframer`] over [`std::io::Read`],
+//! [`SliceDeframer`] over borrowed `&[u8]` slices) strategies and composable
+//! bounds, validation, and observer adapters.
 
 use crate::checksum::Checksum;
 use crate::error::{Error, Result};
@@ -124,6 +126,7 @@ fn write_remainder<W: Write>(
 /// accepted: `StreamWriter` treats any error after accepted bytes as a partial
 /// frame, poisons the writer, and requires recovery before further appends.
 pub trait Framer {
+    /// Frames `payload` and writes the complete frame to `writer`.
     fn frame_and_write<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()>;
 }
 
@@ -169,7 +172,9 @@ pub struct ChecksumFramer<C: Checksum> {
 }
 
 impl<C: Checksum> ChecksumFramer<C> {
-    pub fn new(checksum_alg: C) -> Self {
+    /// Creates a `ChecksumFramer` using `checksum_alg`.
+    #[must_use]
+    pub const fn new(checksum_alg: C) -> Self {
         const {
             assert!(
                 C::SIZE <= 8,
@@ -419,7 +424,9 @@ pub struct DefaultDeframer {
 }
 
 impl DefaultDeframer {
-    pub fn new() -> Self {
+    /// Creates a `DefaultDeframer` with [`DEFAULT_MAX_FRAME_LEN`] (2 GiB) as the maximum payload length.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             max_frame_len: DEFAULT_MAX_FRAME_LEN,
         }
@@ -515,7 +522,9 @@ pub struct ChecksumDeframer<C: Checksum> {
 }
 
 impl<C: Checksum> ChecksumDeframer<C> {
-    pub fn new(checksum_alg: C) -> Self {
+    /// Creates a `ChecksumDeframer` using `checksum_alg` and [`DEFAULT_MAX_FRAME_LEN`] (2 GiB).
+    #[must_use]
+    pub const fn new(checksum_alg: C) -> Self {
         const {
             assert!(
                 C::SIZE <= 8,
@@ -619,7 +628,9 @@ pub struct BoundedFramer<F: Framer> {
 }
 
 impl<F: Framer> BoundedFramer<F> {
-    pub fn new(inner: F, max_len: usize) -> Self {
+    /// Wraps `inner` to reject payloads larger than `max_len` bytes before writing.
+    #[must_use]
+    pub const fn new(inner: F, max_len: usize) -> Self {
         Self { inner, max_len }
     }
 }
@@ -648,8 +659,10 @@ pub struct ValidatingFramer<F: Framer, V: Validator> {
 }
 
 impl<F: Framer, V: Validator> ValidatingFramer<F, V> {
+    /// Wraps `inner` so `validator` inspects each payload before framing.
     #[inline]
-    pub fn new(inner: F, validator: V) -> Self {
+    #[must_use]
+    pub const fn new(inner: F, validator: V) -> Self {
         Self { inner, validator }
     }
 }
@@ -671,8 +684,10 @@ pub struct ValidatingDeframer<D, V: Validator> {
 }
 
 impl<D, V: Validator> ValidatingDeframer<D, V> {
+    /// Wraps `inner` so `validator` inspects each deframed payload before returning it.
     #[inline]
-    pub fn new(inner: D, validator: V) -> Self {
+    #[must_use]
+    pub const fn new(inner: D, validator: V) -> Self {
         Self { inner, validator }
     }
 }
@@ -754,7 +769,9 @@ pub struct ObserverFramer<F: Framer, C: Fn(&[u8])> {
 }
 
 impl<F: Framer, C: Fn(&[u8])> ObserverFramer<F, C> {
-    pub fn new(inner: F, callback: C) -> Self {
+    /// Wraps `inner` so `callback` is invoked with each payload before framing.
+    #[must_use]
+    pub const fn new(inner: F, callback: C) -> Self {
         Self { inner, callback }
     }
 }
@@ -777,7 +794,9 @@ pub struct ObserverDeframer<D, C: Fn(&[u8])> {
 }
 
 impl<D, C: Fn(&[u8])> ObserverDeframer<D, C> {
-    pub fn new(inner: D, callback: C) -> Self {
+    /// Wraps `inner` so `callback` is invoked with each deframed payload.
+    #[must_use]
+    pub const fn new(inner: D, callback: C) -> Self {
         Self { inner, callback }
     }
 }

@@ -58,8 +58,10 @@ pub struct TableRootValidator {
 }
 
 impl TableRootValidator {
-    /// Creates a new `TableRootValidator` with conservative defaults.
-    pub fn new() -> Self {
+    /// Creates a new `TableRootValidator` matching `flatbuffers::VerifierOptions::default()`
+    /// (`max_depth = 64` nested tables, `max_tables = 1_000_000` visited tables per buffer).
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             max_depth: 64,
             max_tables: 1_000_000,
@@ -67,7 +69,8 @@ impl TableRootValidator {
     }
 
     /// Creates a validator with explicit verification limits.
-    pub fn with_limits(max_depth: usize, max_tables: usize) -> Self {
+    #[must_use]
+    pub const fn with_limits(max_depth: usize, max_tables: usize) -> Self {
         Self {
             max_depth,
             max_tables,
@@ -99,14 +102,14 @@ impl Validator for TableRootValidator {
             ..Default::default()
         };
 
-        // Type-agnostic structural verification: manually compute the root table position
-        // from the uoffset at start of the buffer and ask the verifier to visit the table.
         let mut verifier = flatbuffers::Verifier::new(&opts, payload);
 
+        // `root_rel` is read directly from untrusted bytes and may exceed `payload.len()`;
+        // `Verifier::visit_table` checks alignment, bounds, and the vtable soffset before
+        // dereferencing, and `.finish()` pops the verifier's depth accounting.
         let root_rel =
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
 
-        // Validate table structure at computed position.
         verifier
             .visit_table(root_rel)
             .map(|tv| tv.finish())
@@ -128,7 +131,11 @@ pub struct SizeValidator {
 }
 
 impl SizeValidator {
-    pub fn new(min_size: usize, max_size: usize) -> Self {
+    /// Creates a validator accepting payloads whose byte length lies in `min_size..=max_size`.
+    ///
+    /// If `min_size > max_size`, the range is empty and every payload is rejected.
+    #[must_use]
+    pub const fn new(min_size: usize, max_size: usize) -> Self {
         Self { min_size, max_size }
     }
 }
@@ -167,6 +174,8 @@ pub struct CompositeValidator {
 }
 
 impl CompositeValidator {
+    /// Creates an empty `CompositeValidator` pipeline.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             validators: Vec::new(),

@@ -4,7 +4,7 @@ A lightweight, zero-copy oriented, high-performance Rust library for encoding an
 
 FlatStream provides a trait-based architecture for efficiently writing and reading streams of FlatBuffers messages with a focus on maintaining zero-copy behavior. It originated from a high-frequency telemetry capture agent and has evolved into a general-purpose library for high-throughput, low-latency applications that persist and replay streams with predictable performance characteristics.
 
-FlatStream is a small framing layer that adds stream boundaries and optional integrity to ordinary (non–size-prefixed) FlatBuffer payloads. Each frame is: 4-byte little-endian payload length, optional checksum, then payload bytes. The library does not change how FlatBuffers are encoded; it provides ergonomic streaming APIs (e.g., zero-copy reading via process_all()/messages()), configurable frame-length bounds, and composable adapters (checksums, bounds, observers). It integrates cleanly with standard Rust Read/Write and can be used over network transports (e.g., TCP), but networking has not been the primary focus of development or testing.
+FlatStream is a small framing layer that adds stream boundaries and optional integrity to ordinary (non–size-prefixed) FlatBuffer payloads. Each frame is: 4-byte little-endian payload length, optional checksum, then payload bytes. The library does not change how FlatBuffers are encoded; it provides ergonomic streaming APIs (e.g., zero-copy reading via `process_all()` / `messages()`), configurable frame-length bounds, and composable adapters (checksums, bounds, observers, validators). It integrates cleanly with standard Rust `Read` / `Write` (as well as borrowed `&[u8]` / `mmap` slices via `SliceReader`) and can be used over network transports (e.g., TCP), though networking has not been the primary focus of development or testing.
 
 > **Note on Performance:** The performance figures and experimental results cited in the documentation were generated on a modern ARM-based MacBook Pro. Actual performance will vary based on the specific hardware and workload.
 
@@ -271,28 +271,26 @@ FlatStream is designed around composability and zero-cost abstractions to solve 
 
 ### Performance: No Library-Added Copies
 
-Performance is achieved by maintaining the FlatBuffers zero-copy philosophy at every level the library controls (see the TL;DR for the precise scope).
+Performance is achieved by maintaining the FlatBuffers zero-copy philosophy at every level the library controls (see the TL;DR for the precise scope):
 
-- ***Writing:*** Both simple and expert modes pass builder.finished_data() to the `Write` target directly — the library adds no intermediate payload copy. (The target itself may stage bytes, e.g. `BufWriter`.)
-- ***Reading:*** The StreamReader provides zero-copy *access* through its process_all() and messages() APIs, which deliver borrowed slices (&[u8]) directly from the internal read buffer; the `Read` source fills that buffer once per frame.
-- **FlatBuffers Philosophy**: The serialized format IS the wire format, and in some cases a suitable final storage format. Unlike the proposed v2.5 design with its batching and type erasure, the current implementation maintains direct buffer-to-I/O paths and a convenience writer method with optimized, but not ultimate performance.
-- **Benchmarking and Practical Testing**: Benchmarks and experimental script tests validate design choices with feature-gated Criterion benchmarks across configurations. Published figures come only from the in-repo Criterion benchmarks (see the comparative-benchmark section for machine and methodology).
-
-FlatStream solves common streaming challenges by adhering to a few core principles:
+- **Writing**: Both simple and expert modes pass `builder.finished_data()` directly to the `Write` target — the library adds no intermediate payload copy (the target itself may stage bytes, e.g. `BufWriter`).
+- **Reading from `Read` (`StreamReader`)**: `process_all()`, `messages()`, and `read_message()` deliver borrowed slices (`&[u8]`) directly from the reader's reusable high-water-mark buffer; the `Read` source fills that buffer once per frame, and warmed steady-state processing performs zero heap allocations.
+- **Reading from `&'src [u8]` (`SliceReader`)**: When the wire stream already sits in borrowed memory (such as a read-only `mmap` or an already-resident buffer), `SliceReader` sub-slices `&'src [u8]` payloads directly from the source buffer with zero payload copies and zero heap allocations from the first frame (note: calling `std::fs::read` before `SliceReader` still copies once during `fs::read`).
+- **FlatBuffers Philosophy**: The serialized format *is* the wire format, and in many cases a suitable final storage format. Unlike the archived v2.5 experiment with batching and type erasure, the shipped architecture maintains direct buffer-to-I/O paths alongside both simple and expert writer modes.
+- **Benchmarking and Practical Testing**: Design choices are validated with isolated, feature-gated Criterion benchmarks and pinned Gungraun instruction counts (`docs/benchmark/FINDINGS_*.md`).
 
 ### Composability and Static Dispatch
 
 The library utilizes a trait-based Strategy Pattern to separate concerns:
 
-- ***StreamSerialize:*** Defines how user data is serialized into the FlatBufferBuilder.
-- ***Framer / Deframer:*** Defines the wire/file format (e.g., DefaultFramer or ChecksumFramer).
-- ***Checksum:*** Defines the algorithm used for data integrity (e.g., XxHash64, Crc32).
+- **`StreamSerialize` / `StreamDeserialize`**: Define how user data is serialized into a `FlatBufferBuilder` and accessed zero-copy from a verified `&[u8]` payload.
+- **`Framer` / `Deframer` / `SliceDeframer`**: Define the wire/file framing format (e.g., `DefaultFramer` / `DefaultDeframer` or `ChecksumFramer` / `ChecksumDeframer`) over `Write`, `Read`, and borrowed `&[u8]` slices.
+- **`Checksum`**: Defines the algorithm used for data integrity (e.g., `XxHash64`, `Crc32`, `Crc16`).
+- **`Validator` / `SyncPolicy` / `MemoryPolicy`**: Composable payload verification, durability checkpointing, and buffer reclamation strategies.
 
-The core types (`StreamWriter`/`StreamReader`) are generic over these traits. This allows the Rust compiler to use monomorphization, resulting in static dispatch in many cases and avoiding the overhead of dynamic dispatch (vtable lookups) on the critical path.
+The core types (`StreamWriter`, `StreamReader`, `SliceReader`) are generic over these traits. Monomorphization produces static dispatch across the hot path, avoiding vtable lookups except where explicitly opted into (`CompositeValidator` or function-pointer `TypedValidator`).
 
-- ***Zero-Copy by Default:*** The library is designed to maintain FlatBuffers' zero-copy philosophy. `StreamReader` provides zero-copy *access* through borrowed slices (`&[u8]`): a generic `Read` source copies each frame once into the reusable buffer, and warmed steady-state processing adds no allocation, second payload copy, or deserialization.
-
-- ***Pragmatic Performance:*** The StreamWriter offers two modes: a simple, convenient API for common use cases, and an expert-level API that provides fine-grained control over the FlatBufferBuilder lifecycle. This allows developers to avoid common performance pitfalls like memory bloat when dealing with mixed message sizes.
+- **Pragmatic Writer Ergonomics**: `StreamWriter` offers two modes — a simple, convenient API (`write()`) for common use cases, and an expert-level API (`write_finished()`) for fine-grained control over `FlatBufferBuilder` lifecycles when handling mixed message sizes.
 
 
 ## Writing Modes: Simple vs Expert
@@ -355,15 +353,15 @@ The key differences between simple and expert mode are **NOT** about copying (bo
 ## Installation
 
 The crate is intentionally not published to a registry yet (`publish = false`).
-Pin the reviewed Git revision, or use a path dependency while developing both
+Pin the release tag, or use a path dependency while developing both
 repositories together:
 
 ```toml
 [dependencies]
 flatbuffers = "25.9.23" # Use the appropriate version
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "5f0653e" }
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", tag = "v0.2.9", version = "0.2.9" }
 # Local integration alternative:
-# flatstream = { path = "../flatstream-rs" }
+# flatstream = { path = "../flatstream-rs", version = "0.2.9" }
 ```
 
 ### Feature Flags
@@ -378,11 +376,15 @@ Data integrity checks (checksums) are optional and managed via feature flags.
   typed read path for trusted-data benchmarks and specialized deployments.
 - **`instruction_bench`**: Enables the Gungraun instruction-count benchmark;
   run it through `scripts/instruction_counts.sh`.
+- **`comparative_bench`** / **`flatc_example`** / **`lobster`**: Development-only
+  features gating the comparative benchmarks (`bincode`, `serde_json`, `bumpalo`),
+  the `flatc`-generated example (`examples/typed_reading_flatc_example.rs`), and
+  the LOBSTER dataset example/benchmark.
 
 ```toml
 [dependencies]
 # Example: Installing with XxHash support
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", rev = "5f0653e", features = ["xxhash"] }
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", tag = "v0.2.9", version = "0.2.9", features = ["xxhash"] }
 ```
 
 For comprehensive testing with all checksums enabled:
@@ -406,8 +408,9 @@ scripts/fuzz.sh [secs/target]    # manual local cargo-fuzz of the deframers
                                  # (rustup nightly if present, else a Docker
                                  # nightly container; no CI/scheduler)
 scripts/miri.sh                  # manual Miri run over in-src unit tests plus
-                                 # targeted positioned-read integration tests
-                                 # (rustup nightly if present, else Docker)
+                                 # targeted positioned-read, slice-reader, and
+                                 # unsafe_typed integration tests (rustup nightly
+                                 # if present, else Docker)
 scripts/instruction_counts.sh    # pinned-environment instruction counts
                                  # via Gungraun/Callgrind (valgrind/Linux; falls
                                  # back to a Docker container on macOS)
@@ -717,7 +720,7 @@ fn write_typed() -> Result<()> {
 
 ### 3. Reading Data (Zero-Copy)
 
-The `StreamReader` provides a high-performance `process_all` API for zero-copy access.
+`StreamReader` reads from any `std::io::Read` source, copying each frame's payload once into its reusable high-water-mark buffer and yielding borrowed `&[u8]` slices with zero steady-state allocations:
 
 ```rust
 use flatstream::{StreamReader, DefaultDeframer, Result};
@@ -736,6 +739,25 @@ fn read_data(data: Vec<u8>) -> Result<()> {
     })?;
 
     Ok(())
+}
+```
+
+#### Borrowed-slice reading (`SliceReader`)
+
+When the complete wire stream already sits in borrowed memory (for example, a read-only `mmap` of a sealed segment or an already-resident buffer), `SliceReader` parses directly over `&'src [u8]` via `SliceDeframer` and yields `&'src [u8]` payload subslices with zero payload copies and zero heap allocations from the first frame (note: loading a file with `std::fs::read` before constructing a `SliceReader` still copies the file once during `fs::read`):
+
+```rust
+use flatstream::{DefaultDeframer, Result, SliceReader};
+
+fn read_borrowed_slice<'src>(wire: &'src [u8]) -> Result<Vec<&'src [u8]>> {
+    let mut reader = SliceReader::new(wire, DefaultDeframer::new());
+    let mut payloads = Vec::new();
+    while let Some(payload) = reader.read_message()? {
+        // `payload` has lifetime `'src`, independent of `reader`, so borrowed
+        // slices can outlive individual loop iterations without copying.
+        payloads.push(payload);
+    }
+    Ok(payloads)
 }
 ```
 
@@ -773,7 +795,9 @@ fn read_typed(data: Vec<u8>) -> Result<()> {
 The feature-gated `process_typed_unchecked` variant skips verification and is
 therefore an `unsafe` API: the caller must guarantee that every frame is valid
 for the selected root type. Prefer the verified path unless a trusted-data
-benchmark demonstrates that verification is material.
+benchmark demonstrates that verification is material. `SliceReader` exposes the
+identical `process_typed` and `typed_messages` (`SliceTypedMessages`) surface
+with `'src`-lifetime root views.
 
 #### Generic verification (type-agnostic)
 
@@ -854,7 +878,11 @@ A complete but corrupted length header can still declare a large in-bounds paylo
 
 Because `flatstream` wire streams carry no in-band stream header or magic bytes (`docs/WIRE_FORMAT_SPEC.md`), persistent journals store a sibling `MANIFEST` file as the sole source of truth for framing generation, checksum algorithm and byte width (`checksum_width`), application schema generation, and per-segment lifecycle state (`SegmentState::Active` vs. `SegmentState::Sealed { byte_len, content_hash }`).
 
-`flatstream::manifest` (re-exported at the crate root) provides deterministic binary encoding with a domain-separated CRC-32/ISO-HDLC trailer (`"flatstream.manifest.v1"`), pre-read strategy/schema validation, and a crash-safe durable update protocol (`MANIFEST.tmp` → `File::sync_all()` → atomic `rename` → parent directory `sync_all()`):
+`flatstream::manifest` (re-exported at the crate root; binary layout and design details in `docs/DESIGN_v2_9.md` §3) provides deterministic `MANIFEST` v1 binary encoding with unconditional domain-separated CRC-32/ISO-HDLC header and trailer checks (`"flatstream.manifest.v1"`):
+
+- **Pre-read strategy verification**: Call `Manifest::verify_strategy` for homogeneous journals (verifies manifest invariants plus every segment's framing profile and schema generation), or `Manifest::verify_defaults` paired with per-segment `SegmentEntry::verify_strategy` when replaying multi-generation segment sets.
+- **Sealing, retirement, and state-aware recovery**: `Manifest::seal_segment_file` computes a segment's final `byte_len` and whole-file CRC-32/ISO-HDLC `content_hash` and transitions it from `Active` to `Sealed`; `Manifest::remove_segment` retires old segments (e.g. during storage-budget enforcement). On reopen, `SegmentEntry::recover_segment_file` verifies `Sealed` segments (`byte_len`, `content_hash`, `CleanEof`, and optional `frame_count`) in a single streaming read pass without ever truncating them, and runs `recover_file` on `Active` segments — truncating and calling `File::sync_all()` only on a `RecoveryEnd::TornTail`.
+- **Crash-safe atomic persistence**: `Manifest::write_to_dir` and `Manifest::update_in_dir` write `MANIFEST.tmp`, call `File::sync_all()`, atomically rename over `MANIFEST`, and call `sync_dir` (which issues `File::open(dir)?.sync_all()` on Unix and is a documented best-effort no-op on non-Unix platforms after file-level `sync_all` + `rename`).
 
 ```rust
 use flatstream::{
@@ -1434,61 +1462,59 @@ Brief test description:
 
 ## Benchmarking and updating performance figures
 
-This project includes reproducible Criterion benchmarks for both realistic telemetry-style streams and simple primitive-type streams. Use the commands below to regenerate results and update the figures in this README.
+This project includes reproducible Criterion benchmarks under `benches/` and committed findings documents under `docs/benchmark/FINDINGS_*.md`. Published wall-clock comparisons must be collected **one benchmark group at a time on an otherwise idle machine** via `scripts/bench_isolated.sh`, which writes stamped raw output to gitignored `docs/benchmark/raw/` (`docs/benchmark/FINDINGS_VECTORED_FRAMING.md` threat T1 explains why consecutive full-suite runs drift).
 
 Prerequisites:
 
-- Run on AC power; close background tasks for consistent results.
-- Optional: use a consistent toolchain and machine when updating snapshots.
+- Run on AC power; close background tasks so only one benchmark group executes at a time.
+- Use a consistent toolchain and machine when refreshing a findings snapshot.
 
-Commands (write outputs to files):
+Isolated collection commands (writing stamped snapshots to `docs/benchmark/raw/`):
 
 ```bash
-# 1) Core suite (flatstream-only benches)
-cargo bench --locked --bench benchmarks | tee bench_results.txt
+# 1) Comparative suite — simulated telemetry streams (small = 100, large = 100,000 events)
+./scripts/bench_isolated.sh a7_comparative_small comparative_benchmarks 'Small Dataset' -- --features comparative_bench --locked
+./scripts/bench_isolated.sh a7_comparative_large comparative_benchmarks 'Large Dataset' -- --features comparative_bench --locked
 
-# 2) Comparative suite (flatstream vs bincode/serde_json; all_checksums enables
-#    the xxhash64/crc32/crc16 variants recorded in the results file)
-cargo bench --locked --features comparative_bench,all_checksums --bench comparative_benchmarks | tee bench_results.comparative.txt
+# 2) Simple streams suite — primitive numeric & 16-byte string streams + read-only isolation
+./scripts/bench_isolated.sh a7_simple_numeric simple_benchmarks 'Simple Streams \(Numeric\)' -- --features comparative_bench --locked
+./scripts/bench_isolated.sh a7_simple_string  simple_benchmarks 'Simple Streams \(String16\)' -- --features comparative_bench --locked
 
-# 3) Simple streams suite (primitive types, plus read-only deframer isolation)
-cargo bench --locked --features comparative_bench --bench simple_benchmarks | tee bench_results.simple.txt
+# 3) Read-path copy & SliceReader comparison
+./scripts/bench_isolated.sh e5_read_path_copy_default read_path_copy 'default/' -- --features crc32 --locked
+./scripts/bench_isolated.sh e5_read_path_copy_crc32   read_path_copy 'crc32/'   -- --features crc32 --locked
 
-# 4) Memory-policy overhead and reclamation trade-off
-cargo bench --locked --bench memory_policy_benchmarks | tee bench_results.memory_policy.txt
+# 4) Memory-policy overhead and oscillation reclamation trade-off
+./scripts/bench_isolated.sh e4_memory_writer      memory_policy_benchmarks policy_overhead -- --locked
+./scripts/bench_isolated.sh e4_memory_reclamation memory_policy_benchmarks oscillation_reclamation -- --locked
 ```
+
+For quick local triage across an entire bench target (not for publishing cross-run numbers), you can also run `cargo bench --locked --bench benchmarks` directly.
 
 Where to copy numbers from:
 
-- Simulated Telemetry Streams (comparative_benchmarks)
-  - In `bench_results.comparative.txt`, extract the median times for:
-    - Small dataset (100 events): `flatstream_default`, `flatstream_xxhash64`, `bincode`, `serde_json`
-  - Large dataset (~2.4 MiB): `flatstream_default`, `flatstream_xxhash64`, `bincode`, `serde_json`
-  - Replace the historical comparative snapshot only with a same-revision,
-    reproducible release-candidate run.
+- Simulated Telemetry Streams (`comparative_benchmarks`, `docs/benchmark/FINDINGS_COMPARATIVE.md`)
+  - From `docs/benchmark/raw/a7_comparative_small.txt` and `a7_comparative_large.txt`, extract the median times for `flatstream_default`, `flatstream_xxhash64`, `flatstream_crc32`, `flatstream_default_fields_vector`, `flatstream_slice_table_verified_fields`, `flatstream_table_verified_fields`, `bincode`, `bincode_reused_buf`, and `serde_json`.
+  - Replace the comparative snapshot only from a same-revision isolated run alongside an updated `docs/benchmark/FINDINGS_COMPARATIVE.md`.
 
-- Simple streams (primitive types)
-  - In `bench_results.simple.txt`, extract the median times for:
-    - `Simple Streams (Numeric)/write_read_cycle_100/*`
-    - `Simple Streams (String16)/write_read_cycle_100/*`
-    - Read-only: `Simple Streams (Numeric)/read_only_100/*` and `Simple Streams (String16)/read_only_100/*`
+- Simple streams (`simple_benchmarks`, `docs/benchmark/FINDINGS_COMPARATIVE.md`)
+  - From `docs/benchmark/raw/a7_simple_numeric.txt` and `a7_simple_string.txt`, extract the median times for:
+    - `Simple Streams (Numeric)/write_read_cycle_100/*` and `read_only_100/*`
+    - `Simple Streams (String16)/write_read_cycle_100/*` and `read_only_100/*`
   - Update the “Simple streams (primitive types)” section in this README.
 
-- Memory policies
-  - In `bench_results.memory_policy.txt`, extract `policy_overhead/*` and
-    `oscillation_reclamation/*`.
-  - Update the dated “Measured cost” snapshot in “Adaptive Memory Management.”
+- Memory policies (`memory_policy_benchmarks`, `docs/benchmark/FINDINGS_STATIC_MEMORY_POLICY.md`)
+  - From `docs/benchmark/raw/e4_memory_writer.txt`, `e4_memory_reclamation.txt`, and `scripts/instruction_counts.sh` (`a5_instruction_counts.txt`), update `docs/benchmark/FINDINGS_STATIC_MEMORY_POLICY.md` and the corresponding figures in “Adaptive Memory Management.”
 
 Converting medians to messages/sec (optional, shown in this README):
 
-- For write_read_cycle_100: messages_per_sec ≈ 100 / median_seconds.
-  - Example: 3.43 µs → 3.43e-6 s → 100 / 3.43e-6 ≈ 29.2M msgs/s
-- For read_only_100: messages_per_sec ≈ 100 / median_seconds (same formula).
+- For `write_read_cycle_100` and `read_only_100`: `messages_per_sec ≈ 100 / median_seconds` (for the 100,000-event large dataset: `100_000 / median_seconds`).
+  - Example: `2.9046 µs` → `2.9046e-6 s` → `100 / 2.9046e-6 ≈ 34.4M msgs/s`.
 
 Notes:
 
 - The medians printed by Criterion look like `[low mid high]`; use the middle value.
-- This README intentionally reports messages/sec (not byte/s), because wire overhead differs with checksum options.
+- This README intentionally reports messages/sec (not bytes/s), because wire frame sizes differ across checksum options and FlatBuffers vector vs. table layouts.
 
 ## Realistic dataset: LOBSTER (messages + orderbook)
 

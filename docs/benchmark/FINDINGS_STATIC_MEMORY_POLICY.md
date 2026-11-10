@@ -89,7 +89,7 @@ an identical pre-warmed `FlatBufferBuilder` and preallocated 8 KiB
 
 Under `rustc 1.99.0` (LLVM 23.1.1), when the internal builder is pre-warmed and
 `GateOpenNoOp::should_reset` returns `None` unconditionally, LLVM inlines
-`WriterBuilderSlot::after_write` and optimizes the baseline comparison +
+`WriterMemoryPolicy::after_write` and optimizes the baseline comparison +
 no-op decision down to **zero measurable instruction overhead** (−3 instructions
 across 100 frames in `framing_only_workloads`). (In `end_to_end_workloads`,
 `write_default` writes to `Cursor<&mut Vec<u8>>` while

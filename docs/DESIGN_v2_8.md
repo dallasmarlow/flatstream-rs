@@ -85,8 +85,8 @@ control flow:
 - `ErrorKind::Io(source)` uses `source.kind()` (for example,
   `PermissionDenied`);
 - `ErrorKind::UnexpectedEof` uses `io::ErrorKind::UnexpectedEof`;
-- checksum, frame, validation, FlatBuffers, and durability failures use
-  `io::ErrorKind::InvalidData`.
+- checksum, frame, validation, FlatBuffers, poisoned-state, and durability
+  failures use `io::ErrorKind::InvalidData`.
 
 The original 2026-07-24 implementation normalized every variant to `Other`.
 That decision was reversed by owner direction on 2026-07-29: preserving the

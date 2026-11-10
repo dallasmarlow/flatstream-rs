@@ -1,4 +1,9 @@
-//! A generic, composable reader for `flatstream`.
+//! Composable readers for `flatstream`: [`StreamReader`] over [`std::io::Read`]
+//! (copying each payload once into a reusable high-water-mark buffer with zero
+//! steady-state allocations), [`SliceReader`] over borrowed `&'src [u8]` wire
+//! slices such as `mmap` regions (yielding `&'src [u8]` payload subslices with
+//! zero payload copies and zero allocations from the first frame), and
+//! [`read_frame_at`] for retry-safe indexed lookups.
 
 use crate::error::{Error, Result};
 use crate::framing::{Deframer, RetrySafeDeframer, SliceDeframer};
@@ -103,7 +108,9 @@ impl<R: Read> Read for CountingReader<R> {
 /// One successfully decoded frame and its exact wire bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadFrame<'a> {
-    /// Payload borrowed from caller-owned or reader-owned scratch storage.
+    /// Payload borrowed from caller-owned scratch ([`read_frame_at`]),
+    /// reader-owned scratch ([`StreamReader`]), or the source wire slice
+    /// ([`SliceReader`]).
     pub payload: &'a [u8],
     /// Absolute or stream-relative wire range, matching the reader's configured
     /// start offset.
@@ -734,6 +741,7 @@ impl<'a, R: Read, D: Deframer, M: ReaderMemoryBackend> Messages<'a, R, D, M> {
         self.reader.read_message_with_receipt()
     }
 
+    /// Alias for [`next_message`](Self::next_message) for `while let Some(msg) = messages.next()?` loops.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> Result<Option<&[u8]>> {
@@ -806,6 +814,7 @@ where
         }
     }
 
+    /// Alias for [`next_typed`](Self::next_typed) for `while let Some(root) = typed.next()?` loops.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next<'p>(&'p mut self) -> Result<Option<<T as StreamDeserialize<'p>>::Root>> {
@@ -1169,6 +1178,7 @@ impl<'a, 'src, D: SliceDeframer> SliceMessages<'a, 'src, D> {
         self.reader.read_message_with_receipt()
     }
 
+    /// Alias for [`next_message`](Self::next_message) for `while let Some(msg) = messages.next()?` loops.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> Result<Option<&'src [u8]>> {
@@ -1213,6 +1223,7 @@ where
         }
     }
 
+    /// Alias for [`next_typed`](Self::next_typed) for `while let Some(root) = typed.next()?` loops.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> Result<Option<T::Root>> {

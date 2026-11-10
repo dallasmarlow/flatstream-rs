@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Builds a fresh internal builder after a memory policy requests reclamation.
 pub trait BuilderFactory<'a, A: flatbuffers::Allocator>: Send {
+    /// Constructs a new [`FlatBufferBuilder`] with the requested baseline `capacity`.
     fn make_builder(&mut self, capacity: usize) -> FlatBufferBuilder<'a, A>;
 }
 
@@ -231,7 +232,9 @@ pub enum PostWriteOutcome<'a> {
     ///
     /// The receipt identifies the accepted frame; callers must not re-emit it.
     DurabilityFailed {
+        /// Receipt for the frame that was accepted before the checkpoint failed.
         receipt: FrameReceipt,
+        /// Durability error returned to the caller.
         error: &'a Error,
     },
 }

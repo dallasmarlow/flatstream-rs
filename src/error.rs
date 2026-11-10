@@ -1,3 +1,5 @@
+//! Error types ([`Error`], [`ErrorKind`], [`Result`]) and bidirectional `std::io::Error` conversions.
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -22,7 +24,12 @@ pub enum ErrorKind {
 
     /// Checksum mismatch error when calculated checksum doesn't match stored checksum.
     #[error("Checksum mismatch: expected {expected}, got {calculated}")]
-    ChecksumMismatch { expected: u64, calculated: u64 },
+    ChecksumMismatch {
+        /// Stored checksum read from the stream or manifest.
+        expected: u64,
+        /// Checksum calculated over the payload or file bytes.
+        calculated: u64,
+    },
 
     /// Invalid frame error for malformed frames (e.g., oversized length, policy limits).
     ///
@@ -54,6 +61,7 @@ pub enum ErrorKind {
     /// `validator` is typically the value returned by the validator's `.name()` method.
     #[error("Validation failed (validator: {validator}): {reason}")]
     ValidationFailed {
+        /// Diagnostic name of the validator that rejected the payload.
         validator: &'static str,
         /// `Cow` for the same reason as `InvalidFrame::message`: static reasons
         /// stay copy-free, dynamic ones (verifier output, formatted sizes) are

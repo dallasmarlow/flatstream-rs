@@ -55,9 +55,13 @@ pub enum ReclamationReason {
 /// the start of the next read so the payload just returned is never invalidated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationInfo {
+    /// Policy condition that triggered reclamation.
     pub reason: ReclamationReason,
+    /// Byte length of the message that immediately preceded reclamation.
     pub last_message_size: usize,
+    /// Buffer capacity in bytes before reclamation.
     pub capacity_before: usize,
+    /// Configured baseline (writer) or post-shrink capacity (reader) in bytes.
     pub capacity_after: usize,
 }
 
@@ -363,7 +367,14 @@ impl SizeThresholdPolicy {
     /// Default consecutive-small count before firing.
     pub const DEFAULT_MESSAGES_TO_WAIT: u32 = 8;
 
-    pub fn new(grow_above_bytes: usize, shrink_below_bytes: usize, messages_to_wait: u32) -> Self {
+    /// Creates a `SizeThresholdPolicy` that arms after a message of at least `grow_above_bytes`
+    /// and reclaims after `messages_to_wait` consecutive messages of at most `shrink_below_bytes`.
+    #[must_use]
+    pub const fn new(
+        grow_above_bytes: usize,
+        shrink_below_bytes: usize,
+        messages_to_wait: u32,
+    ) -> Self {
         Self {
             grow_above_bytes,
             shrink_below_bytes,

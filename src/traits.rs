@@ -1,4 +1,4 @@
-//! Core traits for the flatstream library.
+//! Payload serialization ([`StreamSerialize`]) and zero-copy root access ([`StreamDeserialize`]) traits.
 
 use crate::error::Result;
 use flatbuffers::FlatBufferBuilder;

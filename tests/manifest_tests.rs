@@ -1,11 +1,11 @@
 //! Fault-injection, crash-recovery, and integration tests for `flatstream::manifest`.
 
 use flatstream::{
-    compute_file_digest, compute_slice_digest, read_frame_at, ChecksumAlgoId, DeframerExt, Error,
-    ErrorKind, FrameReceipt, Framer, FramingProfile, HasFramingProfile, Manifest, RecoveryEnd,
-    SegmentEntry, SegmentState, SequenceRange, SizeValidator, SliceReader, StreamReader,
-    StreamWriter, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
-    MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1,
+    compute_file_digest, compute_slice_digest, read_frame_at, sync_dir, ChecksumAlgoId,
+    DefaultDeframer, DefaultFramer, DeframerExt, Error, ErrorKind, FrameReceipt, Framer,
+    FramingProfile, HasFramingProfile, Manifest, RecoveryEnd, SegmentEntry, SegmentState,
+    SequenceRange, SizeValidator, SliceReader, StreamReader, StreamWriter, FRAMING_GENERATION_V2,
+    MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME, MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -424,8 +424,93 @@ fn end_to_end_integration_with_writer_reader_slice_reader_and_recover_file() {
         .unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::ChecksumMismatch { .. }));
 
+    // Corrupting the first frame's length header in a sealed segment (so frame
+    // parsing fails early before EOF) must still surface as ChecksumMismatch
+    // against the sealed segment's whole-file content_hash.
+    raw[mid] ^= 0x01;
+    raw[3] ^= 0x80;
+    std::fs::write(&seg0_path, &raw).unwrap();
+    let err = final_manifest
+        .segment(0)
+        .unwrap()
+        .recover_segment_file(dir, make_deframer(), SCHEMA_GEN)
+        .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::ChecksumMismatch { .. }));
+
     let (file_len, file_hash) = compute_file_digest(&seg0_path).unwrap();
     assert_eq!(file_len, raw.len() as u64);
     assert_eq!(file_hash, compute_slice_digest(&raw));
     assert_eq!(MANIFEST_VERSION_V1, 1);
+}
+
+#[test]
+fn multi_generation_segments_and_segment_removal_lifecycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // Generation 1: write and seal segment 0 with plain framing and schema_generation = 1.
+    let mut manifest = Manifest::new("palim-journal", FramingProfile::plain(), 1)
+        .with_default_schema_id("palim.scrollback.v1");
+    let seg0_path = manifest
+        .add_active_segment_default_name(0)
+        .unwrap()
+        .file_path(dir);
+    write_segment(&seg0_path, DefaultFramer, &["0:gen1-seg0"]);
+    let seg0 = manifest.seal_segment_file(dir, 0).unwrap();
+    seg0.sequence_range = Some(SequenceRange::new(0, 0).unwrap());
+    seg0.frame_count = Some(1);
+    // Re-sealing an already-sealed segment is rejected rather than silently re-stamping.
+    let re_seal = manifest.seal_segment_file(dir, 0).unwrap_err();
+    assert!(matches!(re_seal.kind(), ErrorKind::InvalidFrame { .. }));
+
+    // Upgrade manifest defaults to schema_generation = 2 and open segment 1.
+    manifest.default_schema_generation = 2;
+    manifest.default_schema_id = "palim.scrollback.v2".to_owned();
+    let seg1_path = manifest
+        .add_active_segment_default_name(1)
+        .unwrap()
+        .file_path(dir);
+    write_segment(&seg1_path, DefaultFramer, &["1:gen2-seg1"]);
+    manifest.write_to_dir(dir).unwrap();
+
+    // Homogeneous `verify_strategy` rejects a mixed-generation segment set so a
+    // single-strategy reader cannot accidentally mis-read an older segment, while
+    // `verify_defaults` + per-segment `recover_segment_file` validates each generation.
+    let loaded = Manifest::read_from_dir(dir).unwrap();
+    assert!(loaded
+        .verify_strategy("palim-journal", &DefaultDeframer::new(), 2)
+        .is_err());
+    loaded
+        .verify_defaults("palim-journal", &DefaultDeframer::new(), 2)
+        .unwrap();
+    assert!(loaded
+        .segment(0)
+        .unwrap()
+        .recover_segment_file(dir, DefaultDeframer::new(), 2)
+        .is_err());
+    let r0 = loaded
+        .segment(0)
+        .unwrap()
+        .recover_segment_file(dir, DefaultDeframer::new(), 1)
+        .unwrap();
+    assert_eq!(r0.frames, 1);
+    let r1 = loaded
+        .segment(1)
+        .unwrap()
+        .recover_segment_file(dir, DefaultDeframer::new(), 2)
+        .unwrap();
+    assert_eq!(r1.frames, 1);
+
+    // Retire oldest sealed segment via remove_segment (budget enforcement pattern).
+    let mut updated = loaded;
+    let removed = updated.remove_segment(0).expect("segment 0 present");
+    assert_eq!(removed.segment_id, 0);
+    assert!(updated.remove_segment(0).is_none());
+    updated.write_to_dir(dir).unwrap();
+    std::fs::remove_file(removed.file_path(dir)).unwrap();
+    sync_dir(dir).unwrap();
+
+    let after_retire = Manifest::read_from_dir(dir).unwrap();
+    assert_eq!(after_retire.segments.len(), 1);
+    assert_eq!(after_retire.segments[0].segment_id, 1);
 }

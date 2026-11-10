@@ -115,6 +115,7 @@
 // The default build is provably free of `unsafe`: the only unsafe block in the
 // crate is the opt-in `unsafe_typed` verification-skipping path (reader.rs).
 #![cfg_attr(not(feature = "unsafe_typed"), forbid(unsafe_code))]
+#![warn(missing_docs)]
 
 pub mod checksum;
 pub mod durability;
@@ -129,7 +130,7 @@ pub mod validation;
 pub mod writer;
 
 // Re-export the main public API for user convenience.
-pub use checksum::NoChecksum;
+pub use checksum::{Checksum, NoChecksum};
 pub use durability::{
     AnySync, Durable, NoSync, SyncEveryBytes, SyncEveryFrame, SyncEveryInterval, SyncEveryNFrames,
     SyncInfo, SyncMode, SyncPolicy, SyncPolicyExt, Syncing,

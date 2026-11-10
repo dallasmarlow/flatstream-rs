@@ -39,6 +39,9 @@ pub trait Checksum {
     /// little-endian, staged in `out`. Returns the wire bytes.
     #[inline]
     fn write_bytes<'a>(&self, value: u64, out: &'a mut [u8; 8]) -> &'a [u8] {
+        // Copy all 8 bytes into `out` and slice `&out[..Self::SIZE]`: the fixed-8
+        // copy has a statically known length so its bounds check folds away and it
+        // compiles to a single 64-bit store.
         out.copy_from_slice(&value.to_le_bytes());
         &out[..Self::SIZE]
     }
@@ -70,6 +73,8 @@ pub trait Checksum {
 }
 
 /// The value mask a `size`-byte wire field can carry: low `8 * size` bits.
+///
+/// Branches on `size >= 8` because `1u64 << 64` overflows a `u64` shift.
 const fn width_mask(size: usize) -> u64 {
     if size >= 8 {
         u64::MAX
@@ -85,7 +90,9 @@ pub struct XxHash64;
 
 #[cfg(feature = "xxhash")]
 impl XxHash64 {
-    pub fn new() -> Self {
+    /// Creates a new `XxHash64` checksum instance.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 }
@@ -119,7 +126,9 @@ pub struct Crc32;
 
 #[cfg(feature = "crc32")]
 impl Crc32 {
-    pub fn new() -> Self {
+    /// Creates a new `Crc32` checksum instance.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 }
@@ -130,7 +139,6 @@ impl Checksum for Crc32 {
     const SIZE: usize = 4;
 
     fn calculate(&self, payload: &[u8]) -> u64 {
-        // crc32fast returns a u32, so we cast it to u64 for trait compatibility.
         crc32fast::hash(payload) as u64
     }
 
@@ -151,7 +159,9 @@ pub struct Crc16;
 
 #[cfg(feature = "crc16")]
 impl Crc16 {
-    pub fn new() -> Self {
+    /// Creates a new `Crc16` checksum instance.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 }
@@ -162,7 +172,6 @@ impl Checksum for Crc16 {
     const SIZE: usize = 2;
 
     fn calculate(&self, payload: &[u8]) -> u64 {
-        // crc16 returns a u16, so we cast it to u64 for trait compatibility.
         crc16::State::<crc16::XMODEM>::calculate(payload) as u64
     }
 
@@ -172,13 +181,18 @@ impl Checksum for Crc16 {
     }
 }
 
-// For backward compatibility, we can provide a "None" checksum implementation
-/// A no-op checksum implementation for when checksums are not needed.
+/// A no-op checksum implementation (`SIZE = 0`) for when checksums are not needed.
+///
+/// `ChecksumFramer<NoChecksum>` emits `[4-byte LE length][payload]` with zero
+/// checksum bytes — byte-identical on the wire to [`DefaultFramer`](crate::DefaultFramer)
+/// and readable by [`DefaultDeframer`](crate::DefaultDeframer).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoChecksum;
 
 impl NoChecksum {
-    pub fn new() -> Self {
+    /// Creates a new `NoChecksum` instance.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 }
@@ -192,7 +206,6 @@ impl Checksum for NoChecksum {
     }
 
     fn verify(&self, _expected: u64, _payload: &[u8]) -> Result<()> {
-        // Always succeeds - no verification needed
         Ok(())
     }
 

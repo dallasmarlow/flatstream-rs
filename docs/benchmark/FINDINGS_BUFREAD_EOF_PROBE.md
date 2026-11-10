@@ -65,7 +65,7 @@ Per-frame latency is computed from Criterion's per-pass median divided by the ex
 
 **Declined — do not add a `BufRead` specialization or parallel `BufRead` deframer/reader API.**
 
-- `Deframer` and `StreamReader<R, D, M>` are generic over `R: Read` (with `StreamReader` wrapping `R` in `CountingReader<R>`). Because stable Rust does not support trait specialization, using `BufRead::fill_buf()` inside `Deframer` would require either narrowing `Deframer` / `StreamReader` from `Read` to `BufRead` (breaking unbuffered `Read` callers) or adding a duplicate `BufReadDeframer` / `BufStreamReader` surface across all adapters (`BoundedDeframer`, `ValidatingDeframer`, `ObserverDeframer`).
+- `Deframer` and `StreamReader<R, D, M>` are generic over `R: Read` (with `StreamReader` wrapping `R` in `CountingReader<R>`). Because stable Rust does not support trait specialization, using `BufRead::fill_buf()` inside `Deframer` would require either narrowing `Deframer` / `StreamReader` from `Read` to `BufRead` (breaking unbuffered `Read` callers) or adding a duplicate `BufReadDeframer` / `BufStreamReader` surface across all deframers and adapters (`DefaultDeframer`, `ChecksumDeframer`, `ValidatingDeframer`, `ObserverDeframer`).
 - Paying that permanent API and adapter duplication cost for `~0.67–1.14 ns/frame` on tiny 64 B frames (`< 1.3%` at 4 KiB) is not justified, especially since `SliceReader` (`SliceDeframer`) already provides a clean, zero-copy fast path (`3.07–4.21 ns/frame` default) for in-memory and `mmap`-backed slices.
 
 ## Threats to validity

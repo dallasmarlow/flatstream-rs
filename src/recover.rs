@@ -29,8 +29,10 @@
 //! Scope: this contract is designed for **append-only journals whose
 //! expected failure mode is a crash during the final write**. It is not a
 //! general repair tool for arbitrarily damaged files, and it must not be
-//! pointed at sealed container files (a valid container footer is handled by
-//! the container layer, never by scanning).
+//! pointed at sealed segments or container files (for manifest-managed segment
+//! sets, [`crate::manifest::SegmentEntry::recover_segment_file`] enforces that
+//! boundary automatically, verifying [`crate::manifest::SegmentState::Sealed`]
+//! segments in a single CRC-32 + framing read pass without ever truncating).
 
 use crate::error::{ErrorKind, Result};
 use crate::framing::Deframer;

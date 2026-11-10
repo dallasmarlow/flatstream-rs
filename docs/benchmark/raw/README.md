@@ -23,10 +23,12 @@ scripts/bench_isolated.sh e4_memory_reclamation memory_policy_benchmarks oscilla
 scripts/bench_isolated.sh e5_positioned_reads positioned_reads Positioned -- --features crc32 --locked
 scripts/bench_isolated.sh e5_forward_position positioned_reads Tracking -- --features crc32 --locked
 
-# A3 read-path copy cost:
+# A3 / E5 read-path copy cost and SliceReader verification:
 scripts/bench_isolated.sh a3_read_copy_default read_path_copy 'default/' -- --features crc32 --locked
 scripts/bench_isolated.sh a3_read_copy_crc32   read_path_copy 'crc32/'   -- --features crc32 --locked
 scripts/bench_isolated.sh a3_read_copy_crc32_recheck read_path_copy 'crc32/262144B' -- --features crc32 --locked
+scripts/bench_isolated.sh e5_read_path_copy_default  read_path_copy 'default/' -- --features crc32 --locked
+scripts/bench_isolated.sh e5_read_path_copy_crc32    read_path_copy 'crc32/'   -- --features crc32 --locked
 
 # A6/A7/A8/A9 isolated collections:
 scripts/bench_isolated.sh a6_agent_memory_pressure agent_workloads 'agent_workloads/memory_pressure' -- --features comparative_bench,all_checksums --locked
@@ -100,8 +102,11 @@ same-revision recollection.
 | `a8_bufread_eof_probe.txt` | `FINDINGS_BUFREAD_EOF_PROBE.md` | complete; `A8 BufRead EOF Probe` 64 B and 4 KiB default/CRC-32 comparison |
 | `a9_write_batch.txt` | `FINDINGS_WRITE_BATCH.md` | complete; `A9 Write Batch Adjudication` per-message vs batch sizes 8, 32, 128 |
 
-Criterion snapshots above were collected one group at a time on the same Apple
-M4 / macOS / Rust 1.97.1 environment stamped in each file. Instruction counts
-use the pinned aarch64 Linux container recorded in their header. Absolute values
+Criterion snapshots above were collected one group at a time on macOS Apple
+Silicon (`Apple M4` / `Apple M4 Pro` under Rust `1.97.1` for the `v0.2.8`
+studies and `Apple M4 Pro` under Rust `1.99.0` for the `v0.2.9` `e5_read_path_copy_*`
+and `a6_*`–`a9_*` studies, as stamped in each file's header). Instruction counts
+(`a5_instruction_counts.txt`) use the pinned `rust:1.99.0-bookworm` aarch64
+Linux container recorded in their header. Absolute values
 remain environment-specific; the findings documents state where repeated runs
 were inconsistent rather than selecting the favourable result.
