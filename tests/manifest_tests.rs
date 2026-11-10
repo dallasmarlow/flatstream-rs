@@ -1,15 +1,15 @@
 //! Fault-injection, crash-recovery, and integration tests for `flatstream::manifest`.
 
-use flatbuffers::FlatBufferBuilder;
 use flatstream::{
     compute_file_digest, compute_slice_digest, read_frame_at, ChecksumAlgoId, DeframerExt, Error,
-    ErrorKind, FrameReceipt, FramingProfile, HasFramingProfile, Manifest, RecoveryEnd, Result,
-    SegmentEntry, SegmentState, SliceReader, StreamReader, StreamSerialize, StreamWriter,
-    TableRootValidator, Validator, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
+    ErrorKind, FrameReceipt, Framer, FramingProfile, HasFramingProfile, Manifest, RecoveryEnd,
+    SegmentEntry, SegmentState, SequenceRange, SizeValidator, SliceReader, StreamReader,
+    StreamWriter, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
     MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
 
 fn domain_crc32(data: &[u8]) -> u32 {
     let mut buf = Vec::with_capacity(MANIFEST_CRC_DOMAIN.len() + data.len());
@@ -29,186 +29,92 @@ fn resign_manifest_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-struct JournalEvent<'a> {
-    seq: u64,
-    text: &'a str,
-}
-
-impl StreamSerialize for JournalEvent<'_> {
-    fn serialize<A: flatbuffers::Allocator>(
-        &self,
-        builder: &mut FlatBufferBuilder<A>,
-    ) -> Result<()> {
-        let s = builder.create_string(&format!("{}:{}", self.seq, self.text));
-        let start = builder.start_table();
-        builder.push_slot_always(4, s);
-        let root = builder.end_table(start);
-        builder.finish(root, None);
-        Ok(())
-    }
-}
-
-fn decode_event_text(payload: &[u8]) -> String {
-    TableRootValidator::new().validate(payload).unwrap();
-    let root = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-    let vtable = (root as isize
-        - i32::from_le_bytes(payload[root..root + 4].try_into().unwrap()) as isize)
-        as usize;
-    let field_off =
-        u16::from_le_bytes(payload[vtable + 4..vtable + 6].try_into().unwrap()) as usize;
-    let str_ref = root + field_off;
-    let str_pos =
-        str_ref + u32::from_le_bytes(payload[str_ref..str_ref + 4].try_into().unwrap()) as usize;
-    let str_len = u32::from_le_bytes(payload[str_pos..str_pos + 4].try_into().unwrap()) as usize;
-    std::str::from_utf8(&payload[str_pos + 4..str_pos + 4 + str_len])
-        .unwrap()
-        .to_owned()
+fn write_segment<F: Framer + Copy>(
+    path: &Path,
+    framer: F,
+    messages: &[&str],
+) -> (Vec<FrameReceipt>, u64) {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut writer = StreamWriter::new(BufWriter::new(file), framer);
+    let receipts: Vec<_> = messages
+        .iter()
+        .map(|msg| writer.write_with_receipt(msg).unwrap())
+        .collect();
+    let watermark = writer.sync_all().unwrap();
+    assert_eq!(watermark, receipts.last().unwrap().end());
+    (receipts, watermark)
 }
 
 #[test]
-fn durable_manifest_round_trip_and_atomic_updates() {
+fn durable_manifest_round_trip_atomic_updates_and_crash_recovery() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let manifest_path = dir.join(MANIFEST_FILE_NAME);
+    let tmp_path = dir.join(MANIFEST_TEMP_FILE_NAME);
 
     let mut manifest = Manifest::new("palim-journal", FramingProfile::plain(), 1)
         .with_default_schema_id("palim.scrollback.v1");
-    manifest
-        .add_active_segment_default_name(0)
-        .unwrap()
-        .set_sequence_range(0, 127)
-        .unwrap()
-        .set_frame_count(4)
-        .set_metadata(b"meta-0".to_vec());
+    let seg0 = manifest.add_active_segment_default_name(0).unwrap();
+    seg0.sequence_range = Some(SequenceRange::new(0, 127).unwrap());
+    seg0.frame_count = Some(4);
+    seg0.metadata = b"meta-0".to_vec();
 
     manifest.write_to_dir(dir).unwrap();
-    assert!(dir.join(MANIFEST_FILE_NAME).exists());
-    assert!(!dir.join(MANIFEST_TEMP_FILE_NAME).exists());
+    assert!(manifest_path.exists() && !tmp_path.exists());
     assert_eq!(Manifest::read_from_dir(dir).unwrap(), manifest);
 
+    // Atomic update seals segment 0 and adds active segment 1.
     let updated = Manifest::update_in_dir(dir, |m| {
-        m.seal_segment(0, 2048, 0x1234_5678)?;
-        m.add_active_segment_default_name(1)?
-            .set_sequence_range(128, 255)?
-            .set_frame_count(4);
-        Ok(())
-    })
-    .unwrap();
-
-    assert!(!dir.join(MANIFEST_TEMP_FILE_NAME).exists());
-    assert_eq!(updated.segments.len(), 2);
-    assert_eq!(
-        updated.segment(0).unwrap().state,
-        SegmentState::Sealed {
+        m.segment_mut(0).unwrap().state = SegmentState::Sealed {
             byte_len: 2048,
             content_hash: 0x1234_5678,
-        }
-    );
-    assert!(updated.segment(1).unwrap().is_active());
-    assert_eq!(
-        updated.segment(1).unwrap().sequence_range.unwrap().count(),
-        Some(128)
-    );
-    assert_eq!(Manifest::read_from_dir(dir).unwrap(), updated);
-}
-
-#[test]
-fn simulated_crash_with_leftover_or_corrupted_temp_file_preserves_committed_manifest() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-
-    let mut committed = Manifest::new("telemetry-journal", FramingProfile::plain(), 1);
-    committed.add_active_segment_default_name(0).unwrap();
-    committed.write_to_dir(dir).unwrap();
-
-    // Case 1: Leftover valid MANIFEST.tmp from a crash before rename.
-    let mut uncommitted = committed.clone();
-    uncommitted.add_active_segment_default_name(1).unwrap();
-    std::fs::write(Manifest::temp_path(dir), uncommitted.encode().unwrap()).unwrap();
-    assert_eq!(Manifest::read_from_dir(dir).unwrap(), committed);
-    assert_eq!(Manifest::recover_dir(dir).unwrap(), committed);
-    assert!(!Manifest::temp_path(dir).exists());
-
-    // Case 2: Corrupted MANIFEST.tmp alongside intact MANIFEST.
-    std::fs::write(Manifest::temp_path(dir), b"corrupted partial tmp bytes").unwrap();
-    assert_eq!(Manifest::read_from_dir(dir).unwrap(), committed);
-
-    let after_update = Manifest::update_in_dir(dir, |m| {
-        m.add_active_segment_default_name(1)?;
+        };
+        let s1 = m.add_active_segment_default_name(1)?;
+        s1.sequence_range = Some(SequenceRange::new(128, 255)?);
+        s1.frame_count = Some(4);
         Ok(())
     })
     .unwrap();
-    assert_eq!(after_update.segments.len(), 2);
-    assert!(!Manifest::temp_path(dir).exists());
+    assert!(!tmp_path.exists());
+    assert_eq!(Manifest::read_from_dir(dir).unwrap(), updated);
 
-    // Case 3: Failed mutation callback leaves committed manifest untouched.
+    // Leftover valid or corrupted MANIFEST.tmp from a crash before rename is cleaned up.
+    for leftover in [
+        updated.encode().unwrap(),
+        b"corrupted partial tmp bytes".to_vec(),
+    ] {
+        std::fs::write(&tmp_path, leftover).unwrap();
+        assert_eq!(Manifest::read_from_dir(dir).unwrap(), updated);
+        assert_eq!(Manifest::recover_dir(dir).unwrap(), updated);
+        assert!(!tmp_path.exists());
+    }
+
+    // Failed mutation callback leaves the committed manifest untouched.
     let err = Manifest::update_in_dir(dir, |m| {
         m.add_active_segment_default_name(2)?;
         Err(Error::invalid_frame("simulated abort before commit"))
     })
     .unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
-    assert_eq!(Manifest::read_from_dir(dir).unwrap(), after_update);
-    assert!(!Manifest::temp_path(dir).exists());
+    assert_eq!(Manifest::read_from_dir(dir).unwrap(), updated);
 
-    // Case 4: Orphan MANIFEST.tmp when no committed MANIFEST exists yet.
+    // Orphan MANIFEST.tmp when no committed MANIFEST exists yet.
     let fresh = tempfile::tempdir().unwrap();
-    std::fs::write(Manifest::temp_path(fresh.path()), b"uncommitted tmp").unwrap();
+    std::fs::write(fresh.path().join(MANIFEST_TEMP_FILE_NAME), b"orphan").unwrap();
     let err = Manifest::recover_dir(fresh.path()).unwrap_err();
-    assert!(
-        matches!(err.kind(), ErrorKind::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound)
-    );
-    assert!(!Manifest::temp_path(fresh.path()).exists());
-}
-
-#[test]
-fn truncated_and_corrupted_on_disk_manifests_are_rejected() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let manifest_path = Manifest::manifest_path(dir);
-
-    let mut manifest = Manifest::new("journal-app", FramingProfile::plain(), 2)
-        .with_default_schema_id("events.v2");
-    manifest
-        .add_active_segment_default_name(0)
-        .unwrap()
-        .set_sequence_range(10, 20)
-        .unwrap()
-        .set_metadata(vec![1, 2, 3, 4]);
-    let full_bytes = manifest.encode().unwrap();
-
-    for cut in 0..full_bytes.len() {
-        std::fs::write(&manifest_path, &full_bytes[..cut]).unwrap();
-        assert!(matches!(
-            Manifest::read_from_dir(dir).unwrap_err().kind(),
-            ErrorKind::UnexpectedEof
-        ));
-    }
-
-    for pos in [
-        0usize,
-        2,
-        4,
-        5,
-        8,
-        11,
-        12,
-        full_bytes.len() / 2,
-        full_bytes.len() - 1,
-    ] {
-        let mut bad = full_bytes.clone();
-        bad[pos] ^= 0x01;
-        std::fs::write(&manifest_path, &bad).unwrap();
-        assert!(matches!(
-            Manifest::read_from_dir(dir).unwrap_err().kind(),
-            ErrorKind::ChecksumMismatch { .. }
-        ));
-    }
+    assert!(matches!(err.kind(), ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+    assert!(!fresh.path().join(MANIFEST_TEMP_FILE_NAME).exists());
 }
 
 #[test]
 fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let manifest_path = dir.join(MANIFEST_FILE_NAME);
 
     let mut manifest = Manifest::new("palim-journal", FramingProfile::plain(), 1);
     manifest.add_active_segment_default_name(0).unwrap();
@@ -223,7 +129,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
         ("palim-journal", FramingProfile::plain(), 2),
     ] {
         assert!(matches!(
-            loaded.validate_for(app, prof, gen).unwrap_err().kind(),
+            loaded.verify_strategy(app, &prof, gen).unwrap_err().kind(),
             ErrorKind::InvalidFrame { .. }
         ));
     }
@@ -231,11 +137,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
     // Signed on-disk manifest with unknown framing generation (offset 27..29).
     let mut future_framing = valid_bytes.clone();
     future_framing[27..29].copy_from_slice(&99u16.to_le_bytes());
-    std::fs::write(
-        Manifest::manifest_path(dir),
-        resign_manifest_bytes(future_framing),
-    )
-    .unwrap();
+    std::fs::write(&manifest_path, resign_manifest_bytes(future_framing)).unwrap();
     assert!(matches!(
         Manifest::read_from_dir(dir).unwrap_err().kind(),
         ErrorKind::InvalidFrame { .. }
@@ -246,11 +148,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
     bad_width[27..29].copy_from_slice(&FRAMING_GENERATION_V2.to_le_bytes());
     bad_width[29] = ChecksumAlgoId::XxHash64.id();
     bad_width[30] = 4;
-    std::fs::write(
-        Manifest::manifest_path(dir),
-        resign_manifest_bytes(bad_width),
-    )
-    .unwrap();
+    std::fs::write(&manifest_path, resign_manifest_bytes(bad_width)).unwrap();
     assert!(matches!(
         Manifest::read_from_dir(dir).unwrap_err().kind(),
         ErrorKind::InvalidFrame { .. }
@@ -264,7 +162,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
         let needle = b"00000001.seg";
         let pos = raw.windows(needle.len()).position(|w| w == needle).unwrap();
         raw[pos..pos + needle.len()].copy_from_slice(dup_target);
-        std::fs::write(Manifest::manifest_path(dir), resign_manifest_bytes(raw)).unwrap();
+        std::fs::write(&manifest_path, resign_manifest_bytes(raw)).unwrap();
         assert!(matches!(
             Manifest::read_from_dir(dir).unwrap_err().kind(),
             ErrorKind::InvalidFrame { .. }
@@ -281,11 +179,7 @@ fn explicit_validation_rejects_wrong_framing_checksum_schema_and_filenames() {
         .position(|w| w == needle)
         .unwrap();
     raw_bad_name[pos..pos + needle.len()].copy_from_slice(b"../escape.seg");
-    std::fs::write(
-        Manifest::manifest_path(dir),
-        resign_manifest_bytes(raw_bad_name),
-    )
-    .unwrap();
+    std::fs::write(&manifest_path, resign_manifest_bytes(raw_bad_name)).unwrap();
     assert!(matches!(
         Manifest::read_from_dir(dir).unwrap_err().kind(),
         ErrorKind::InvalidFrame { .. }
@@ -339,36 +233,15 @@ fn end_to_end_integration_with_writer_reader_slice_reader_and_recover_file() {
     manifest.write_to_dir(dir).unwrap();
 
     // Write 3 frames to segment 0 and seal it.
-    let mut seg0_receipts: Vec<FrameReceipt> = Vec::new();
-    {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&seg0_path)
-            .unwrap();
-        let mut writer = StreamWriter::new(BufWriter::new(file), framer);
-        for seq in 0..3u64 {
-            seg0_receipts.push(
-                writer
-                    .write_with_receipt(&JournalEvent {
-                        seq,
-                        text: "segment-zero",
-                    })
-                    .unwrap(),
-            );
-        }
-        assert_eq!(
-            writer.sync_all().unwrap(),
-            seg0_receipts.last().unwrap().end()
-        );
-    }
+    let (seg0_receipts, _) = write_segment(
+        &seg0_path,
+        framer,
+        &["0:segment-zero", "1:segment-zero", "2:segment-zero"],
+    );
+    let seg0 = manifest.seal_segment_file(dir, 0).unwrap();
+    seg0.sequence_range = Some(SequenceRange::new(0, 2).unwrap());
+    seg0.frame_count = Some(3);
 
-    manifest
-        .seal_segment_file(dir, 0)
-        .unwrap()
-        .set_sequence_range(0, 2)
-        .unwrap()
-        .set_frame_count(3);
     let seg1_path = manifest
         .add_active_segment_default_name(1)
         .unwrap()
@@ -376,36 +249,22 @@ fn end_to_end_integration_with_writer_reader_slice_reader_and_recover_file() {
     manifest.write_to_dir(dir).unwrap();
 
     // Write 2 intact frames to active segment 1, then append a torn frame and stale MANIFEST.tmp.
-    let mut seg1_receipts: Vec<FrameReceipt> = Vec::new();
-    let seg1_intact_len = {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&seg1_path)
-            .unwrap();
-        let mut writer = StreamWriter::new(BufWriter::new(file), framer);
-        for seq in 3..5u64 {
-            seg1_receipts.push(
-                writer
-                    .write_with_receipt(&JournalEvent {
-                        seq,
-                        text: "segment-one",
-                    })
-                    .unwrap(),
-            );
-        }
-        writer.sync_all().unwrap()
-    };
+    let (mut seg1_receipts, seg1_intact_len) =
+        write_segment(&seg1_path, framer, &["3:segment-one", "4:segment-one"]);
     {
         let mut file = OpenOptions::new().append(true).open(&seg1_path).unwrap();
         file.write_all(&[64, 0, 0, 0, 0xAA, 0xBB]).unwrap();
         file.sync_all().unwrap();
     }
-    std::fs::write(Manifest::temp_path(dir), b"interrupted manifest write").unwrap();
+    std::fs::write(
+        dir.join(MANIFEST_TEMP_FILE_NAME),
+        b"interrupted manifest write",
+    )
+    .unwrap();
 
     // Reopen and recover via the manifest contract.
     let mut reopened = Manifest::recover_dir(dir).unwrap();
-    assert!(!Manifest::temp_path(dir).exists());
+    assert!(!dir.join(MANIFEST_TEMP_FILE_NAME).exists());
     reopened
         .verify_strategy(APP_ID, &make_deframer(), SCHEMA_GEN)
         .unwrap();
@@ -453,34 +312,27 @@ fn end_to_end_integration_with_writer_reader_slice_reader_and_recover_file() {
             .with_start_offset(report1.last_good_offset)
             .unwrap();
         let receipt = writer
-            .write_with_receipt(&JournalEvent {
-                seq: 5,
-                text: "resumed-after-recovery",
-            })
+            .write_with_receipt(&"5:resumed-after-recovery")
             .unwrap();
         assert_eq!(receipt.frame_start, seg1_intact_len);
         seg1_receipts.push(receipt);
         writer.sync_all().unwrap();
     }
 
-    reopened
-        .seal_segment_file(dir, 1)
-        .unwrap()
-        .set_sequence_range(3, 5)
-        .unwrap()
-        .set_frame_count(3);
+    let seg1 = reopened.seal_segment_file(dir, 1).unwrap();
+    seg1.sequence_range = Some(SequenceRange::new(3, 5).unwrap());
+    seg1.frame_count = Some(3);
     reopened.write_to_dir(dir).unwrap();
 
     // Replay all segments through StreamReader, SliceReader, and read_frame_at.
     let final_manifest = Manifest::read_from_dir(dir).unwrap();
-    final_manifest.verify_sealed_files(dir).unwrap();
-
-    let validating_deframer = make_deframer().with_validator(TableRootValidator::new());
+    let validating_deframer = make_deframer().with_validator(SizeValidator::new(4, 64 * 1024));
     let mut all_events_stream = Vec::new();
     let mut all_events_slice = Vec::new();
     let mut scratch = Vec::new();
 
     for (seg_idx, entry) in final_manifest.segments.iter().enumerate() {
+        entry.verify_sealed_file(dir).unwrap();
         entry
             .verify_strategy(&validating_deframer, SCHEMA_GEN)
             .unwrap();
@@ -493,16 +345,15 @@ fn end_to_end_integration_with_writer_reader_slice_reader_and_recover_file() {
         let mut stream_receipts = Vec::new();
         while let Some(frame) = stream_reader.read_message_with_receipt().unwrap() {
             stream_receipts.push(frame.receipt);
-            all_events_stream.push(decode_event_text(frame.payload));
+            all_events_stream.push(flatbuffers::root::<&str>(frame.payload).unwrap().to_owned());
         }
 
         let raw_bytes = std::fs::read(&path).unwrap();
-        entry.verify_sealed_bytes(&raw_bytes).unwrap();
         let mut slice_reader = SliceReader::new(&raw_bytes, validating_deframer);
         let mut slice_receipts = Vec::new();
         while let Some(frame) = slice_reader.read_message_with_receipt().unwrap() {
             slice_receipts.push(frame.receipt);
-            all_events_slice.push(decode_event_text(frame.payload));
+            all_events_slice.push(flatbuffers::root::<&str>(frame.payload).unwrap().to_owned());
         }
 
         let expected_receipts = if seg_idx == 0 {

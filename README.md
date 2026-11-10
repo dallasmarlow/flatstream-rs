@@ -887,7 +887,7 @@ fn main() -> Result<()> {
         writer.write(&"first-event")?;
         writer.sync_all()?;
     }
-    manifest.seal_segment_file(&dir, 0)?.set_frame_count(1);
+    manifest.seal_segment_file(&dir, 0)?.frame_count = Some(1);
     manifest.write_to_dir(&dir)?;
 
     // 3. Reopen: clean up any leftover MANIFEST.tmp, validate strategy & schema

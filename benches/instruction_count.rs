@@ -343,9 +343,7 @@ bench_fn!(write_crc32_receipt, setup = events_with_writer_parity, (events: Vec<T
     frame_all_receipt(&events, ChecksumFramer::new(Crc32::new()))
 });
 
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_sync_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
+bench_fn!(write_static_sync_policy_not_due, setup = events, (events: Vec<TelemetryEvent>) -> usize {
     let policy = SyncEveryNFrames::new(
         NonZeroU64::new((MESSAGE_COUNT + 1) as u64).unwrap(),
         SyncMode::Data,
@@ -356,11 +354,8 @@ fn write_static_sync_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
         writer.write(black_box(event)).unwrap();
     }
     writer.into_inner().inner.into_inner().len()
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_sync_policy_once(events: Vec<TelemetryEvent>) -> usize {
+});
+bench_fn!(write_static_sync_policy_once, setup = events, (events: Vec<TelemetryEvent>) -> usize {
     let policy = SyncEveryNFrames::new(
         NonZeroU64::new(MESSAGE_COUNT as u64).unwrap(),
         SyncMode::Data,
@@ -373,18 +368,15 @@ fn write_static_sync_policy_once(events: Vec<TelemetryEvent>) -> usize {
     let sink = writer.into_inner();
     black_box(sink.syncs);
     sink.inner.into_inner().len()
-}
-
-#[library_benchmark]
-#[bench::messages_100(setup = events)]
-fn write_static_memory_policy_not_due(events: Vec<TelemetryEvent>) -> usize {
+});
+bench_fn!(write_static_memory_policy_not_due, setup = events, (events: Vec<TelemetryEvent>) -> usize {
     let mut writer =
         StreamWriter::new(Cursor::new(Vec::new()), DefaultFramer).with_memory_policy(GateOpenNoOp);
     for event in &events {
         writer.write(black_box(event)).unwrap();
     }
     writer.into_inner().into_inner().len()
-}
+});
 
 bench_fn!(read_default, setup = default_stream, (data: Vec<u8>) -> usize {
     read_len_all(&data, DefaultDeframer::new())
@@ -621,45 +613,40 @@ fn setup_warmed_memory_not_due_writer() -> (Vec<TelemetryEvent>, WarmedMemoryWri
     )
 }
 
-bench_fn!(
+macro_rules! bench_warmed_write {
+    ($name:ident, $setup:ident, $writer_ty:ty) => {
+        bench_fn!(
+            $name,
+            setup = $setup,
+            ((events, mut writer): (Vec<TelemetryEvent>, $writer_ty)) -> (usize, Vec<TelemetryEvent>, $writer_ty) {
+                for event in &events {
+                    writer.write(black_box(event)).unwrap();
+                }
+                (writer.bytes_written() as usize, events, writer)
+            }
+        );
+    };
+}
+
+bench_warmed_write!(
     framing_write_default_warmed,
-    setup = setup_warmed_default_writer,
-    ((events, mut writer): (Vec<TelemetryEvent>, WarmedDefaultWriter)) -> (usize, Vec<TelemetryEvent>, WarmedDefaultWriter) {
-        for event in &events {
-            writer.write(black_box(event)).unwrap();
-        }
-        (writer.bytes_written() as usize, events, writer)
-    }
+    setup_warmed_default_writer,
+    WarmedDefaultWriter
 );
-bench_fn!(
+bench_warmed_write!(
     framing_write_static_sync_policy_not_due,
-    setup = setup_warmed_sync_not_due_writer,
-    ((events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter)) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
-        for event in &events {
-            writer.write(black_box(event)).unwrap();
-        }
-        (writer.bytes_written() as usize, events, writer)
-    }
+    setup_warmed_sync_not_due_writer,
+    WarmedSyncWriter
 );
-bench_fn!(
+bench_warmed_write!(
     framing_write_static_sync_policy_once,
-    setup = setup_warmed_sync_once_writer,
-    ((events, mut writer): (Vec<TelemetryEvent>, WarmedSyncWriter)) -> (usize, Vec<TelemetryEvent>, WarmedSyncWriter) {
-        for event in &events {
-            writer.write(black_box(event)).unwrap();
-        }
-        (writer.bytes_written() as usize, events, writer)
-    }
+    setup_warmed_sync_once_writer,
+    WarmedSyncWriter
 );
-bench_fn!(
+bench_warmed_write!(
     framing_write_static_memory_policy_not_due,
-    setup = setup_warmed_memory_not_due_writer,
-    ((events, mut writer): (Vec<TelemetryEvent>, WarmedMemoryWriter)) -> (usize, Vec<TelemetryEvent>, WarmedMemoryWriter) {
-        for event in &events {
-            writer.write(black_box(event)).unwrap();
-        }
-        (writer.bytes_written() as usize, events, writer)
-    }
+    setup_warmed_memory_not_due_writer,
+    WarmedMemoryWriter
 );
 
 fn stream_with_warmup_frame<F: Framer>(framer: F) -> Vec<u8> {
@@ -725,18 +712,20 @@ fn setup_framing_read_crc32_accounted() -> Crc32CursorReader {
 }
 
 fn deframe_warmed_direct<D: Deframer>(
-    cursor: &mut VecCursor,
-    buffer: &mut Vec<u8>,
+    mut cursor: VecCursor,
+    mut buffer: Vec<u8>,
     deframer: &D,
-) -> usize {
+) -> (usize, VecCursor, Vec<u8>) {
     let mut total = 0usize;
-    while let Some(n) = deframer.read_and_deframe(cursor, buffer).unwrap() {
+    while let Some(n) = deframer.read_and_deframe(&mut cursor, &mut buffer).unwrap() {
         total = total.wrapping_add(consume_payload(&buffer[..n]));
     }
-    total
+    (total, cursor, buffer)
 }
 
-fn deframe_warmed_accounted<D: Deframer>(reader: &mut StreamReader<VecCursor, D>) -> usize {
+fn deframe_warmed_accounted<D: Deframer>(
+    mut reader: StreamReader<VecCursor, D>,
+) -> (usize, StreamReader<VecCursor, D>) {
     let mut total = 0usize;
     reader
         .process_all(|payload| {
@@ -744,10 +733,12 @@ fn deframe_warmed_accounted<D: Deframer>(reader: &mut StreamReader<VecCursor, D>
             Ok(())
         })
         .unwrap();
-    total
+    (total, reader)
 }
 
-fn deframe_warmed_receipt<D: Deframer>(reader: &mut StreamReader<VecCursor, D>) -> usize {
+fn deframe_warmed_receipt<D: Deframer>(
+    mut reader: StreamReader<VecCursor, D>,
+) -> (usize, StreamReader<VecCursor, D>) {
     let mut total = 0usize;
     let mut receipt_acc = 0u64;
     reader
@@ -759,55 +750,49 @@ fn deframe_warmed_receipt<D: Deframer>(reader: &mut StreamReader<VecCursor, D>) 
             Ok(())
         })
         .unwrap();
-    black_box((total, receipt_acc)).0
+    (black_box((total, receipt_acc)).0, reader)
 }
 
 bench_fn!(
     framing_read_direct,
     setup = setup_framing_read_direct,
-    ((mut cursor, mut buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
-        let total = deframe_warmed_direct(&mut cursor, &mut buffer, &DefaultDeframer::new());
-        (total, cursor, buffer)
+    ((cursor, buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
+        deframe_warmed_direct(cursor, buffer, &DefaultDeframer::new())
     }
 );
 bench_fn!(
     framing_read_accounted,
     setup = setup_framing_read_accounted,
-    (mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
-        let total = deframe_warmed_accounted(&mut reader);
-        (total, reader)
+    (reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
+        deframe_warmed_accounted(reader)
     }
 );
 bench_fn!(
     framing_read_receipt,
     setup = setup_framing_read_accounted,
-    (mut reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
-        let total = deframe_warmed_receipt(&mut reader);
-        (total, reader)
+    (reader: DefaultCursorReader) -> (usize, DefaultCursorReader) {
+        deframe_warmed_receipt(reader)
     }
 );
 bench_fn!(
     framing_read_crc32_direct,
     setup = setup_framing_read_crc32_direct,
-    ((mut cursor, mut buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
-        let total = deframe_warmed_direct(&mut cursor, &mut buffer, &ChecksumDeframer::new(Crc32::new()));
-        (total, cursor, buffer)
+    ((cursor, buffer): (VecCursor, Vec<u8>)) -> (usize, VecCursor, Vec<u8>) {
+        deframe_warmed_direct(cursor, buffer, &ChecksumDeframer::new(Crc32::new()))
     }
 );
 bench_fn!(
     framing_read_crc32,
     setup = setup_framing_read_crc32_accounted,
-    (mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
-        let total = deframe_warmed_accounted(&mut reader);
-        (total, reader)
+    (reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
+        deframe_warmed_accounted(reader)
     }
 );
 bench_fn!(
     framing_read_crc32_receipt,
     setup = setup_framing_read_crc32_accounted,
-    (mut reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
-        let total = deframe_warmed_receipt(&mut reader);
-        (total, reader)
+    (reader: Crc32CursorReader) -> (usize, Crc32CursorReader) {
+        deframe_warmed_receipt(reader)
     }
 );
 bench_fn!(framing_read_slice_direct, setup = default_stream, (data: Vec<u8>) -> (usize, Vec<u8>) {

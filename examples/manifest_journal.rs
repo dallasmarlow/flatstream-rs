@@ -58,10 +58,9 @@ where
     // 1. Initialize journal manifest and active segment 0.
     let mut manifest = Manifest::new(APP_ID, framer.framing_profile(), SCHEMA_GENERATION)
         .with_default_schema_id(SCHEMA_ID);
-    let seg0_path = manifest
-        .add_active_segment_default_name(0)?
-        .set_metadata(b"session=example-01".to_vec())
-        .file_path(&dir);
+    let seg0 = manifest.add_active_segment_default_name(0)?;
+    seg0.metadata = b"session=example-01".to_vec();
+    let seg0_path = seg0.file_path(&dir);
     manifest.write_to_dir(&dir)?;
 
     let seg0_bytes_written = {
@@ -77,11 +76,12 @@ where
     };
 
     // 2. Seal segment 0 and rotate to active segment 1.
-    manifest
-        .seal_segment_file(&dir, 0)?
-        .set_sequence_range(0, 2)?
-        .set_frame_count(3)
-        .set_metadata(b"sealed-cleanly".to_vec());
+    {
+        let seg0 = manifest.seal_segment_file(&dir, 0)?;
+        seg0.sequence_range = Some(SequenceRange::new(0, 2)?);
+        seg0.frame_count = Some(3);
+        seg0.metadata = b"sealed-cleanly".to_vec();
+    }
 
     let seg0_entry = manifest.segment(0).expect("segment 0 present");
     assert_eq!(
@@ -122,7 +122,7 @@ where
 
     assert!(matches!(
         reopened
-            .validate_for(APP_ID, mismatched_profile, SCHEMA_GENERATION)
+            .verify_strategy(APP_ID, &mismatched_profile, SCHEMA_GENERATION)
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidFrame { .. }

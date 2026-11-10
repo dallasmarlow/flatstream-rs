@@ -214,13 +214,13 @@ fn seed_fuzz_corpus() {
     // Valid encoded Manifest seed for `Manifest::decode` fuzzing.
     let mut manifest = Manifest::new("flatstream.fuzz.seed", FramingProfile::crc32(), 1)
         .with_default_schema_id("telemetry.v1");
-    manifest
-        .add_active_segment(1, "000001.flat")
-        .unwrap()
-        .set_sequence_range(0, 2)
-        .unwrap()
-        .set_frame_count(3)
-        .seal(192, 0xCBF4_3926);
+    let seg = manifest.add_active_segment(1, "000001.flat").unwrap();
+    seg.sequence_range = Some(SequenceRange::new(0, 2).unwrap());
+    seg.frame_count = Some(3);
+    seg.state = SegmentState::Sealed {
+        byte_len: 192,
+        content_hash: 0xCBF4_3926,
+    };
     let manifest_bytes = manifest.encode().unwrap();
     assert_eq!(Manifest::decode(&manifest_bytes).unwrap(), manifest);
     plain_seeds.push(("manifest_valid_v1.bin".to_string(), manifest_bytes));

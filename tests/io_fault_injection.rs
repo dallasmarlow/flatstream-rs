@@ -26,41 +26,67 @@ enum ObservedWrite {
     },
 }
 
-fn record_event(log: &Arc<Mutex<Vec<ObservedWrite>>>, event: PostWriteEvent<'_>) {
-    let entry = match event.outcome {
-        PostWriteOutcome::Succeeded(receipt) => ObservedWrite::Succeeded(receipt),
-        PostWriteOutcome::SerializationFailed(_) => panic!("unexpected SerializationFailed"),
-        PostWriteOutcome::WriteFailed {
-            frame_start,
-            bytes_accepted,
-            error,
-        } => {
-            let (io_kind, is_poisoned_err) = match error.kind() {
-                ErrorKind::Io(e) => (Some(e.kind()), false),
-                ErrorKind::Poisoned => (None, true),
-                other => panic!("unexpected WriteFailed error kind: {other:?}"),
-            };
-            ObservedWrite::WriteFailed {
+fn event_recorder() -> (Arc<Mutex<Vec<ObservedWrite>>>, impl PostWriteObserver) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let obs = Arc::clone(&events);
+    let callback = move |event: PostWriteEvent<'_>| {
+        let entry = match event.outcome {
+            PostWriteOutcome::Succeeded(receipt) => ObservedWrite::Succeeded(receipt),
+            PostWriteOutcome::SerializationFailed(_) => panic!("unexpected SerializationFailed"),
+            PostWriteOutcome::WriteFailed {
                 frame_start,
                 bytes_accepted,
-                io_kind,
-                is_poisoned_err,
+                error,
+            } => {
+                let (io_kind, is_poisoned_err) = match error.kind() {
+                    ErrorKind::Io(e) => (Some(e.kind()), false),
+                    ErrorKind::Poisoned => (None, true),
+                    other => panic!("unexpected WriteFailed error kind: {other:?}"),
+                };
+                ObservedWrite::WriteFailed {
+                    frame_start,
+                    bytes_accepted,
+                    io_kind,
+                    is_poisoned_err,
+                }
             }
-        }
-        PostWriteOutcome::DurabilityFailed { receipt, error } => match error.kind() {
-            ErrorKind::DurabilityFailed {
-                attempted_watermark,
-                previous_watermark,
-                ..
-            } => ObservedWrite::DurabilityFailed {
-                receipt,
-                attempted_watermark: *attempted_watermark,
-                previous_watermark: *previous_watermark,
+            PostWriteOutcome::DurabilityFailed { receipt, error } => match error.kind() {
+                ErrorKind::DurabilityFailed {
+                    attempted_watermark,
+                    previous_watermark,
+                    ..
+                } => ObservedWrite::DurabilityFailed {
+                    receipt,
+                    attempted_watermark: *attempted_watermark,
+                    previous_watermark: *previous_watermark,
+                },
+                other => panic!("unexpected DurabilityFailed error kind: {other:?}"),
             },
-            other => panic!("unexpected DurabilityFailed error kind: {other:?}"),
-        },
+        };
+        obs.lock().unwrap().push(entry);
     };
-    log.lock().unwrap().push(entry);
+    (events, callback)
+}
+
+macro_rules! for_all_strategies {
+    ($test_fn:ident) => {
+        $test_fn(DefaultFramer, DefaultDeframer::new());
+        #[cfg(feature = "crc16")]
+        $test_fn(
+            ChecksumFramer::new(Crc16::new()),
+            ChecksumDeframer::new(Crc16::new()),
+        );
+        #[cfg(feature = "crc32")]
+        $test_fn(
+            ChecksumFramer::new(Crc32::new()),
+            ChecksumDeframer::new(Crc32::new()),
+        );
+        #[cfg(feature = "xxhash")]
+        $test_fn(
+            ChecksumFramer::new(XxHash64::new()),
+            ChecksumDeframer::new(XxHash64::new()),
+        );
+    };
 }
 
 #[test]
@@ -107,14 +133,15 @@ where
     ];
 
     let mut expected_wire = Vec::new();
-    let mut expected_receipts = Vec::new();
-    {
+    let expected_receipts: Vec<_> = {
         let mut ref_writer = StreamWriter::new(&mut expected_wire, framer);
-        for msg in &messages {
-            expected_receipts.push(ref_writer.write_with_receipt(msg).unwrap());
-        }
+        let receipts: Vec<_> = messages
+            .iter()
+            .map(|msg| ref_writer.write_with_receipt(msg).unwrap())
+            .collect();
         ref_writer.flush().unwrap();
-    }
+        receipts
+    };
 
     for mode in [
         VectoredMode::NativeVectored,
@@ -141,69 +168,52 @@ where
             if mode == VectoredMode::FallbackSingleWrite {
                 assert!(sink.write_calls > 0);
             }
-            let produced = sink.into_inner();
-            assert_eq!(produced, expected_wire);
-
-            let mut sr = StreamReader::new(Cursor::new(&produced), deframer);
-            let mut br = SliceReader::new(&produced, deframer);
-            for (idx, expected_msg) in messages.iter().enumerate() {
-                let sf = sr.read_message_with_receipt().unwrap().unwrap();
-                let bf = br.read_message_with_receipt().unwrap().unwrap();
-                assert_eq!(sf.receipt, expected_receipts[idx]);
-                assert_eq!(bf.receipt, expected_receipts[idx]);
-                assert_eq!(sf.payload, bf.payload);
-                assert_eq!(
-                    flatbuffers::root::<&str>(sf.payload).unwrap(),
-                    *expected_msg
-                );
-            }
-            assert!(sr.read_message().unwrap().is_none());
-            assert!(br.read_message().unwrap().is_none());
+            assert_eq!(sink.into_inner(), expected_wire);
         }
     }
+
+    let mut sr = StreamReader::new(Cursor::new(&expected_wire), deframer);
+    let mut br = SliceReader::new(&expected_wire, deframer);
+    for (idx, expected_msg) in messages.iter().enumerate() {
+        let sf = sr.read_message_with_receipt().unwrap().unwrap();
+        let bf = br.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(
+            (sf.receipt, bf.receipt),
+            (expected_receipts[idx], expected_receipts[idx])
+        );
+        assert_eq!(sf.payload, bf.payload);
+        assert_eq!(
+            flatbuffers::root::<&str>(sf.payload).unwrap(),
+            *expected_msg
+        );
+    }
+    assert!(sr.read_message().unwrap().is_none() && br.read_message().unwrap().is_none());
 }
 
 #[test]
 fn faulty_writer_short_writes_and_interrupted_are_byte_exact_across_framers() {
-    assert_short_writes_and_interrupted_round_trip(DefaultFramer, DefaultDeframer::new());
-    #[cfg(feature = "crc16")]
-    assert_short_writes_and_interrupted_round_trip(
-        ChecksumFramer::new(Crc16::new()),
-        ChecksumDeframer::new(Crc16::new()),
-    );
-    #[cfg(feature = "crc32")]
-    assert_short_writes_and_interrupted_round_trip(
-        ChecksumFramer::new(Crc32::new()),
-        ChecksumDeframer::new(Crc32::new()),
-    );
-    #[cfg(feature = "xxhash")]
-    assert_short_writes_and_interrupted_round_trip(
-        ChecksumFramer::new(XxHash64::new()),
-        ChecksumDeframer::new(XxHash64::new()),
-    );
+    for_all_strategies!(assert_short_writes_and_interrupted_round_trip);
 }
 
 #[test]
 fn faulty_writer_zero_byte_failure_does_not_poison_and_allows_retry() {
+    let mut ref_buf = Vec::new();
+    let receipt0 = StreamWriter::new(&mut ref_buf, DefaultFramer)
+        .write_with_receipt(&"first-frame")
+        .unwrap();
+    let boundary = receipt0.end() as usize;
+
     for mode in [
         VectoredMode::NativeVectored,
         VectoredMode::FallbackSingleWrite,
     ] {
-        let mut ref_buf = Vec::new();
-        let receipt0 = StreamWriter::new(&mut ref_buf, DefaultFramer)
-            .write_with_receipt(&"first-frame")
-            .unwrap();
-        let boundary = receipt0.end() as usize;
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let events_obs = Arc::clone(&events);
+        let (events, obs) = event_recorder();
         let sink = FaultyWriter::new(Vec::new())
             .with_vectored_mode(mode)
             .with_max_chunk(3)
             .with_interrupted_every(2)
             .with_fail_after_bytes(boundary, io::ErrorKind::WouldBlock);
-        let mut writer = StreamWriter::new(sink, DefaultFramer)
-            .with_post_write_observer(move |ev: PostWriteEvent<'_>| record_event(&events_obs, ev));
+        let mut writer = StreamWriter::new(sink, DefaultFramer).with_post_write_observer(obs);
 
         assert_eq!(writer.write_with_receipt(&"first-frame").unwrap(), receipt0);
         assert_eq!(writer.bytes_written(), receipt0.end());
@@ -211,28 +221,22 @@ fn faulty_writer_zero_byte_failure_does_not_poison_and_allows_retry() {
         // 0-byte failure at frame boundary does not poison.
         let err = writer.write_with_receipt(&"second-frame").unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::Io(e) if e.kind() == io::ErrorKind::WouldBlock));
-        assert!(!writer.is_poisoned());
-        assert_eq!(writer.bytes_written(), receipt0.end());
+        assert!(!writer.is_poisoned() && writer.bytes_written() == receipt0.end());
 
         // 0-byte WriteZero stall at frame boundary also does not poison.
         let mut sink = writer.into_inner();
         sink.clear_faults();
-        let sink = sink.with_stall_after_bytes(boundary);
-        let events_stall = Arc::new(Mutex::new(Vec::new()));
-        let events_stall_obs = Arc::clone(&events_stall);
-        let mut writer = StreamWriter::new(sink, DefaultFramer)
+        let (events_stall, obs_stall) = event_recorder();
+        let mut writer = StreamWriter::new(sink.with_stall_after_bytes(boundary), DefaultFramer)
             .with_start_offset(receipt0.end())
             .unwrap()
-            .with_post_write_observer(move |ev: PostWriteEvent<'_>| {
-                record_event(&events_stall_obs, ev)
-            });
+            .with_post_write_observer(obs_stall);
 
         let stall_err = writer.write_with_receipt(&"second-frame").unwrap_err();
         assert!(
             matches!(stall_err.kind(), ErrorKind::Io(e) if e.kind() == io::ErrorKind::WriteZero)
         );
-        assert!(!writer.is_poisoned());
-        assert_eq!(writer.bytes_written(), receipt0.end());
+        assert!(!writer.is_poisoned() && writer.bytes_written() == receipt0.end());
 
         // Clear fault and retry frame 1 at `receipt0.end()`.
         let mut sink = writer.into_inner();
@@ -241,8 +245,10 @@ fn faulty_writer_zero_byte_failure_does_not_poison_and_allows_retry() {
             .with_start_offset(receipt0.end())
             .unwrap();
         let r1 = writer.write_with_receipt(&"second-frame").unwrap();
-        assert_eq!(r1.frame_start, receipt0.end());
-        assert_eq!(writer.bytes_written(), r1.end());
+        assert_eq!(
+            (r1.frame_start, writer.bytes_written()),
+            (receipt0.end(), r1.end())
+        );
 
         let final_bytes = writer.into_inner().into_inner();
         let mut reader = SliceReader::new(&final_bytes, DefaultDeframer::new());
@@ -316,11 +322,8 @@ where
                 sink.with_fail_after_bytes(budget, io::ErrorKind::BrokenPipe)
             };
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let events_obs = Arc::clone(&events);
-            let mut writer = StreamWriter::new(sink, framer).with_post_write_observer(
-                move |ev: PostWriteEvent<'_>| record_event(&events_obs, ev),
-            );
+            let (events, obs) = event_recorder();
+            let mut writer = StreamWriter::new(sink, framer).with_post_write_observer(obs);
 
             assert_eq!(
                 writer.write_with_receipt(&"intact-frame-0").unwrap(),
@@ -401,45 +404,29 @@ where
 
 #[test]
 fn faulty_writer_partial_frame_sweep_poisons_tracks_bytes_and_recovers() {
-    assert_partial_write_sweep_and_recovery(DefaultFramer, DefaultDeframer::new());
-    #[cfg(feature = "crc16")]
-    assert_partial_write_sweep_and_recovery(
-        ChecksumFramer::new(Crc16::new()),
-        ChecksumDeframer::new(Crc16::new()),
-    );
-    #[cfg(feature = "crc32")]
-    assert_partial_write_sweep_and_recovery(
-        ChecksumFramer::new(Crc32::new()),
-        ChecksumDeframer::new(Crc32::new()),
-    );
-    #[cfg(feature = "xxhash")]
-    assert_partial_write_sweep_and_recovery(
-        ChecksumFramer::new(XxHash64::new()),
-        ChecksumDeframer::new(XxHash64::new()),
-    );
+    for_all_strategies!(assert_partial_write_sweep_and_recovery);
 }
 
 #[test]
 fn faulty_writer_flush_and_sync_failures_report_durability_failed_without_losing_accepted_frame() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let events_obs = Arc::clone(&events);
+    let (events, obs) = event_recorder();
     let mut writer = StreamWriter::new(FaultyWriter::new(Vec::new()), DefaultFramer)
         .with_sync_policy(SyncEveryFrame::new(SyncMode::All))
-        .with_post_write_observer(move |ev: PostWriteEvent<'_>| record_event(&events_obs, ev));
+        .with_post_write_observer(obs);
 
     let r0 = writer.write_with_receipt(&"durable-frame-0").unwrap();
     assert_eq!(writer.durable_watermark(), Some(r0.end()));
+    let _ = events;
 
     let sink0 = writer.into_inner();
     assert_eq!(sink0.sync_all_calls, 1);
     let sink = FaultyWriter::new(sink0.into_inner()).with_fail_on_sync(io::ErrorKind::Other);
-    let events2 = Arc::new(Mutex::new(Vec::new()));
-    let events2_obs = Arc::clone(&events2);
+    let (events2, obs2) = event_recorder();
     let mut writer = StreamWriter::new(sink, DefaultFramer)
         .with_start_offset(r0.end())
         .unwrap()
         .with_sync_policy(SyncEveryFrame::new(SyncMode::Data))
-        .with_post_write_observer(move |ev: PostWriteEvent<'_>| record_event(&events2_obs, ev));
+        .with_post_write_observer(obs2);
 
     let err = writer.write_with_receipt(&"accepted-frame-1").unwrap_err();
     let expected_r1 = match err.kind() {

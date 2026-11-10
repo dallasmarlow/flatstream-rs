@@ -523,37 +523,13 @@ fn fuzz_promoted_checksum_and_validator_multi_frame_parity() {
         framer.frame_and_write(&mut s1, &valid_empty_table).unwrap();
         let f0_end = s1.len();
         framer.frame_and_write(&mut s1, &unaligned_root).unwrap();
-        let f1_end = s1.len();
-
+        assert_reader_slice_parity(&s1, deframer);
         let mut sr = StreamReader::new(std::io::Cursor::new(&s1), deframer);
-        let mut br = SliceReader::new(&s1, deframer);
-        let (sf0, bf0) = (
-            sr.read_message_with_receipt().unwrap().unwrap(),
-            br.read_message_with_receipt().unwrap().unwrap(),
-        );
-        assert_eq!(
-            (sf0.payload, bf0.payload),
-            (&valid_empty_table[..], &valid_empty_table[..])
-        );
-        assert_eq!(sf0.receipt, bf0.receipt);
-        assert_eq!(
-            (sr.bytes_consumed(), br.bytes_consumed()),
-            (f0_end as u64, f0_end as u64)
-        );
-
+        assert!(sr.read_message_with_receipt().unwrap().is_some());
         assert!(matches!(
             sr.read_message_with_receipt().unwrap_err().kind(),
             ErrorKind::ValidationFailed { .. }
         ));
-        assert!(matches!(
-            br.read_message_with_receipt().unwrap_err().kind(),
-            ErrorKind::ValidationFailed { .. }
-        ));
-        assert_eq!(
-            (sr.bytes_consumed(), br.bytes_consumed()),
-            (f1_end as u64, f1_end as u64)
-        );
-        assert!(sr.is_poisoned() && br.is_poisoned());
 
         // Case 2: Frame 0 valid table, Frame 1 corrupted checksum byte.
         let mut s2 = Vec::new();

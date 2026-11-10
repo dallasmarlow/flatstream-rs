@@ -1,24 +1,21 @@
 use flatstream::Durable;
 use std::io::{self, IoSlice, Write};
 
-/// Controls how [`FaultyWriter`] handles [`Write::write_vectored`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectoredMode {
-    /// Consumes across multiple [`IoSlice`]s up to `max_chunk` bytes per call.
     NativeVectored,
-    /// Delegates `write_vectored` to `self.write` on the first non-empty slice.
     FallbackSingleWrite,
 }
 
-/// Deterministic writer-side fault-injection harness mirroring `FaultyReader`.
 #[derive(Debug)]
 pub struct FaultyWriter<W> {
-    inner: W,
+    pub inner: W,
     vectored_mode: VectoredMode,
     max_chunk: Option<usize>,
     interrupted_every: Option<usize>,
-    stall_after_bytes: Option<usize>,
-    fail_after_bytes: Option<(usize, io::ErrorKind)>,
+    /// `Some((budget, Some(kind)))` fails with `kind` after `budget` bytes;
+    /// `Some((budget, None))` stalls (`Ok(0)`) after `budget` bytes.
+    limit: Option<(usize, Option<io::ErrorKind>)>,
     fail_on_flush: Option<io::ErrorKind>,
     fail_on_sync: Option<io::ErrorKind>,
     call_counter: usize,
@@ -37,8 +34,7 @@ impl<W> FaultyWriter<W> {
             vectored_mode: VectoredMode::NativeVectored,
             max_chunk: None,
             interrupted_every: None,
-            stall_after_bytes: None,
-            fail_after_bytes: None,
+            limit: None,
             fail_on_flush: None,
             fail_on_sync: None,
             call_counter: 0,
@@ -57,7 +53,6 @@ impl<W> FaultyWriter<W> {
     }
 
     pub fn with_max_chunk(mut self, max_chunk: usize) -> Self {
-        assert!(max_chunk > 0);
         self.max_chunk = Some(max_chunk);
         self
     }
@@ -68,12 +63,12 @@ impl<W> FaultyWriter<W> {
     }
 
     pub fn with_stall_after_bytes(mut self, budget: usize) -> Self {
-        self.stall_after_bytes = Some(budget);
+        self.limit = Some((budget, None));
         self
     }
 
     pub fn with_fail_after_bytes(mut self, budget: usize, kind: io::ErrorKind) -> Self {
-        self.fail_after_bytes = Some((budget, kind));
+        self.limit = Some((budget, Some(kind)));
         self
     }
 
@@ -89,8 +84,7 @@ impl<W> FaultyWriter<W> {
 
     pub fn clear_faults(&mut self) {
         self.interrupted_every = None;
-        self.stall_after_bytes = None;
-        self.fail_after_bytes = None;
+        self.limit = None;
         self.fail_on_flush = None;
         self.fail_on_sync = None;
     }
@@ -110,26 +104,14 @@ impl<W> FaultyWriter<W> {
         {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        if let Some((budget, kind)) = self.fail_after_bytes {
+        let mut allowed = self.max_chunk.map_or(requested, |c| requested.min(c));
+        if let Some((budget, kind)) = self.limit {
             if self.accepted_bytes >= budget {
-                return Err(io::Error::new(kind, "injected writer fault"));
+                return match kind {
+                    Some(k) => Err(io::Error::new(k, "injected writer fault")),
+                    None => Ok(0),
+                };
             }
-        }
-        if self
-            .stall_after_bytes
-            .is_some_and(|budget| self.accepted_bytes >= budget)
-        {
-            return Ok(0);
-        }
-
-        let mut allowed = requested;
-        if let Some(chunk) = self.max_chunk {
-            allowed = allowed.min(chunk);
-        }
-        if let Some((budget, _)) = self.fail_after_bytes {
-            allowed = allowed.min(budget - self.accepted_bytes);
-        }
-        if let Some(budget) = self.stall_after_bytes {
             allowed = allowed.min(budget - self.accepted_bytes);
         }
         Ok(allowed)
@@ -160,9 +142,6 @@ impl<W: Write> Write for FaultyWriter<W> {
                 let mut remaining = self.negotiate_budget(total_requested)?;
                 let mut total_written = 0usize;
                 for slice in bufs {
-                    if remaining == 0 {
-                        break;
-                    }
                     let take = slice.len().min(remaining);
                     if take > 0 {
                         self.inner.write_all(&slice[..take])?;
