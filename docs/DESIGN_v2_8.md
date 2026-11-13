@@ -1,7 +1,7 @@
 # Design Document: flatstream-rs v2.8 — Receipts, Framing, Durability, and Observability
 
 **Version:** 1.0
-**Status:** Implemented and tagged as `v0.2.8` (`5f0653e`)
+**Status:** Implemented on branch `v0.2.8`; pending review and tag
 **Author:** Dallas Marlow
 **Date:** 2026-07-24
 **Updated:** 2026-07-30
@@ -85,8 +85,8 @@ control flow:
 - `ErrorKind::Io(source)` uses `source.kind()` (for example,
   `PermissionDenied`);
 - `ErrorKind::UnexpectedEof` uses `io::ErrorKind::UnexpectedEof`;
-- checksum, frame, validation, FlatBuffers, poisoned-state, and durability
-  failures use `io::ErrorKind::InvalidData`.
+- checksum, frame, validation, FlatBuffers, and durability failures use
+  `io::ErrorKind::InvalidData`.
 
 The original 2026-07-24 implementation normalized every variant to `Other`.
 That decision was reversed by owner direction on 2026-07-29: preserving the
@@ -209,10 +209,10 @@ quietly lose the vectored path rather than misbehave.
   installed; `FINDINGS_POST_WRITE_OBSERVER.md` records its paired overhead.
 - **Memory dispatch:** existing writer/reader reclamation tests pass unchanged,
   including deferred reader shrink and custom factories. The static refactor
-  removed the optional box and its dispatch; `FINDINGS_STATIC_MEMORY_POLICY.md`
-  records the refreshed `rustc 1.99.0` instruction counts (`−0.03`
-  instructions/frame for a static gate-open no-op policy over a pre-warmed
-  builder). Reader reclamation clears the existing
+  removed the optional box and its dispatch; the committed instruction deltas
+  in `FINDINGS_STATIC_MEMORY_POLICY.md` predate final writer fail-stop
+  hardening and are marked historical there — recollect before quoting a
+  current per-frame figure. Reader reclamation clears the existing
   `Vec` and calls `shrink_to(baseline)` at the deferred boundary rather than
   constructing a second vector. `shrink_to` may still reallocate; reclamation
   remains an intentional cold allocator event, outside the steady-state claim.

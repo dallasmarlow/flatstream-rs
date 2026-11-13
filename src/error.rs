@@ -1,4 +1,9 @@
 //! Error types ([`Error`], [`ErrorKind`], [`Result`]) and bidirectional `std::io::Error` conversions.
+//!
+//! Scope: pointer-sized boxed error taxonomy shared across framing, validation,
+//! durability, recovery, and manifest persistence; recovery and poisoning policy
+//! decisions live in [`recover`](mod@crate::recover), [`reader`](crate::reader), and
+//! [`writer`](crate::writer).
 
 use std::borrow::Cow;
 use std::fmt;

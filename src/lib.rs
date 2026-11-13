@@ -130,7 +130,7 @@ pub mod validation;
 pub mod writer;
 
 // Re-export the main public API for user convenience.
-pub use checksum::{Checksum, NoChecksum};
+pub use checksum::{Checksum, ChecksumAlgoId, NoChecksum};
 pub use durability::{
     AnySync, Durable, NoSync, SyncEveryBytes, SyncEveryFrame, SyncEveryInterval, SyncEveryNFrames,
     SyncInfo, SyncMode, SyncPolicy, SyncPolicyExt, Syncing,
@@ -142,10 +142,7 @@ pub use framing::{
     ValidatingFramer, DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
 };
 pub use manifest::{
-    compute_file_digest, compute_slice_digest, sync_dir, validate_segment_file_name,
-    ChecksumAlgoId, FramingProfile, HasFramingProfile, Manifest, SegmentEntry, SegmentState,
-    SequenceRange, FRAMING_GENERATION_V2, MANIFEST_CRC_DOMAIN, MANIFEST_FILE_NAME,
-    MANIFEST_TEMP_FILE_NAME, MANIFEST_VERSION_V1, MAX_MANIFEST_BYTES,
+    FramingProfile, HasFramingProfile, Manifest, SegmentEntry, SegmentState, SequenceRange,
 };
 pub use policy::{
     AdaptiveWatermarkPolicy, Clock, MemoryPolicy, MonotonicClock, NoMemoryPolicy, NoOpPolicy,
@@ -155,7 +152,9 @@ pub use reader::{
     read_frame_at, Messages, ReadFrame, ReaderMemoryPolicy, SliceMessages, SliceReader,
     SliceTypedMessages, StreamReader, TypedMessages,
 };
-pub use recover::{recover, recover_file, RecoveryEnd, RecoveryReport};
+pub use recover::{
+    recover, recover_file, recover_file_with, recover_with, RecoveryEnd, RecoveryReport,
+};
 pub use traits::StreamDeserialize;
 pub use traits::StreamSerialize;
 pub use validation::{

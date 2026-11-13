@@ -4,6 +4,10 @@
 //! slices such as `mmap` regions (yielding `&'src [u8]` payload subslices with
 //! zero payload copies and zero allocations from the first frame), and
 //! [`read_frame_at`] for retry-safe indexed lookups.
+//!
+//! Scope: sequential and positioned payload access, exact [`FrameReceipt`]
+//! accounting, and fail-stop poisoning; torn-tail crash recovery lives in
+//! [`recover`](mod@crate::recover).
 
 use crate::error::{Error, Result};
 use crate::framing::{Deframer, RetrySafeDeframer, SliceDeframer};
@@ -344,7 +348,7 @@ pub struct StreamReader<R: Read, D: Deframer, M = NoMemoryPolicy> {
     deframer: D,
     // The reader owns its buffer, resizing as needed.
     buffer: Vec<u8>,
-    memory: M,
+    policy: M,
     /// A failed read that consumed bytes leaves sequential alignment
     /// indeterminate. Require reconstruction before another read.
     poisoned: bool,
@@ -364,7 +368,7 @@ where
             .field("position_overflowed", &self.reader.position_overflowed)
             .field("poisoned", &self.poisoned)
             .field("deframer", &self.deframer)
-            .field("memory", &self.memory)
+            .field("policy", &self.policy)
             .finish()
     }
 }
@@ -376,7 +380,7 @@ impl<R: Read, D: Deframer> StreamReader<R, D, NoMemoryPolicy> {
             reader: CountingReader::new(reader),
             deframer,
             buffer: Vec::new(),
-            memory: NoMemoryPolicy,
+            policy: NoMemoryPolicy,
             poisoned: false,
         }
     }
@@ -387,7 +391,7 @@ impl<R: Read, D: Deframer> StreamReader<R, D, NoMemoryPolicy> {
             reader: CountingReader::new(reader),
             deframer,
             buffer: Vec::with_capacity(capacity),
-            memory: NoMemoryPolicy,
+            policy: NoMemoryPolicy,
             poisoned: false,
         }
     }
@@ -415,7 +419,7 @@ impl<R: Read, D: Deframer, M: ReaderMemoryBackend> StreamReader<R, D, M> {
             reader: self.reader,
             deframer: self.deframer,
             buffer: self.buffer,
-            memory: ReaderMemoryPolicy::new(policy),
+            policy: ReaderMemoryPolicy::new(policy),
             poisoned: self.poisoned,
         }
     }
@@ -444,7 +448,7 @@ impl<R: Read, D: Deframer, M: ReaderMemoryBackend> StreamReader<R, D, M> {
         if self.poisoned {
             return Err(Error::poisoned());
         }
-        self.memory.before_read(&mut self.buffer);
+        self.policy.before_read(&mut self.buffer);
         let frame_start = self.bytes_consumed();
         let result = self
             .deframer
@@ -457,7 +461,7 @@ impl<R: Read, D: Deframer, M: ReaderMemoryBackend> StreamReader<R, D, M> {
                         "deframer returned a payload length beyond its buffer",
                     ));
                 }
-                self.memory.after_read(self.buffer.capacity(), n);
+                self.policy.after_read(self.buffer.capacity(), n);
                 let wire_len = self.bytes_consumed() - frame_start;
                 Ok(Some(ReadFrame {
                     payload: &self.buffer[..n],
@@ -924,6 +928,16 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
         }
     }
 
+    #[cold]
+    fn fail_position_overflow(&mut self) -> Error {
+        self.position_overflowed = true;
+        self.poisoned = true;
+        Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream position exceeds u64",
+        ))
+    }
+
     /// Reads one message and returns its borrowed payload with exact wire bounds.
     ///
     /// The receipt is measured from this reader's configured start offset and
@@ -955,12 +969,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
                     ));
                 }
                 let Some(end_offset) = self.start_offset.checked_add(self.pos as u64) else {
-                    self.position_overflowed = true;
-                    self.poisoned = true;
-                    return Err(Error::from(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "stream position exceeds u64",
-                    )));
+                    return Err(self.fail_position_overflow());
                 };
                 if range.start < start_pos || range.end > self.pos {
                     self.poisoned = true;
@@ -986,12 +995,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
                 if self.pos != start_pos {
                     self.pos = self.pos.clamp(start_pos, self.src.len());
                     if self.start_offset.checked_add(self.pos as u64).is_none() {
-                        self.position_overflowed = true;
-                        self.poisoned = true;
-                        return Err(Error::from(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "stream position exceeds u64",
-                        )));
+                        return Err(self.fail_position_overflow());
                     }
                     self.poisoned = true;
                     return Err(Error::unexpected_eof());
@@ -1002,12 +1006,7 @@ impl<'src, D: SliceDeframer> SliceReader<'src, D> {
                 let raw_pos = self.pos;
                 self.pos = self.pos.clamp(start_pos, self.src.len());
                 if self.start_offset.checked_add(self.pos as u64).is_none() {
-                    self.position_overflowed = true;
-                    self.poisoned = true;
-                    return Err(Error::from(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "stream position exceeds u64",
-                    )));
+                    return Err(self.fail_position_overflow());
                 }
                 if raw_pos != start_pos || self.position_overflowed {
                     self.poisoned = true;

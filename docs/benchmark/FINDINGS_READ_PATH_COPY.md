@@ -295,15 +295,23 @@ single `pos: usize` slice advance).
 
 ### E5 Verification Takeaway
 
-1. **Zero abstraction penalty.** Both `SliceDeframer::deframe_slice` and the
-   full `SliceReader::process_all` loop (including `u64` stream-offset
-   accounting, fail-stop checks, and slice-range bounds guards) track the
-   hand-written `borrow_slice` model within ~6% at ≥ 4 KiB (with `slice_reader`
-   at +5.8% on the 256 KiB CRC-32 point) and within 0.15 ns (+10%) at 64 B.
+1. **Signed deltas vs. the `borrow_slice` model.** On default framing,
+   `SliceDeframer::deframe_slice` is `−11.3%` (`0.63` vs `0.71 ns`) at 64 B,
+   `+6.1%` (`4.01` vs `3.78 ns`) at 4 KiB, `+4.2%` (`7.86` vs `7.54 ns`) at
+   64 KiB, and `−8.9%` (`6.25` vs `6.86 ns`) at 256 KiB; `SliceReader::process_all`
+   (adding `u64` stream-offset accounting and fail-stop poisoning) is `+9.9%`
+   (`0.78` vs `0.71 ns`, `+0.07 ns`) at 64 B, `−5.0%` (`3.59` vs `3.78 ns`) at
+   4 KiB, `−8.8%` (`6.88` vs `7.54 ns`) at 64 KiB, and `−8.3%` (`6.29` vs
+   `6.86 ns`) at 256 KiB. On CRC-32 framing, `deframe_slice` stays within
+   `−1.1%` to `+0.5%` of `borrow_slice` across all sizes (`3.67` vs `3.71 ns`
+   at 64 B through `23.45` vs `23.50 µs` at 256 KiB), while `slice_reader`
+   measures `+1.9%` at 64 B, `−0.2%` at 4 KiB, `+0.2%` at 64 KiB, and `+5.6%`
+   (`24.82` vs `23.50 µs`, `+1.32 µs`) at 256 KiB.
 2. **Confirmed A3 payoff.** On un-checksummed frames ≥ 4 KiB, `SliceReader`
    eliminates ~94–99.8% of in-memory read time (`64.68 ns → 3.59 ns` at 4 KiB;
    `3.64 µs → 6.29 ns` at 256 KiB). On CRC-32 frames ≥ 4 KiB, `SliceReader`
-   reclaims the `memcpy` share (~14–17% at 4–64 KiB) while CRC verification
-   continues to dominate total read time, confirming the A3 prediction.
+   reclaims the `memcpy` share (~14–17% at 4–64 KiB; `−10.7%` at 256 KiB) while
+   CRC verification continues to dominate total read time, confirming the A3
+   prediction.
 
 [`Read`]: https://doc.rust-lang.org/std/io/trait.Read.html

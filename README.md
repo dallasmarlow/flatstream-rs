@@ -359,7 +359,8 @@ repositories together:
 ```toml
 [dependencies]
 flatbuffers = "25.9.23" # Use the appropriate version
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", tag = "v0.2.9", version = "0.2.9" }
+# Latest tagged release on main (`v0.2.8`); once `v0.2.9` is tagged, pin `tag = "v0.2.9"`:
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", branch = "v0.2.9", version = "0.2.9" }
 # Local integration alternative:
 # flatstream = { path = "../flatstream-rs", version = "0.2.9" }
 ```
@@ -384,7 +385,7 @@ Data integrity checks (checksums) are optional and managed via feature flags.
 ```toml
 [dependencies]
 # Example: Installing with XxHash support
-flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", tag = "v0.2.9", version = "0.2.9", features = ["xxhash"] }
+flatstream = { git = "https://github.com/dallasmarlow/flatstream-rs", branch = "v0.2.9", version = "0.2.9", features = ["xxhash"] }
 ```
 
 For comprehensive testing with all checksums enabled:
@@ -852,7 +853,7 @@ fn read_safely(data: Vec<u8>) -> Result<()> {
 
 ### Crash recovery for journals
 
-A journal that stopped mid-append — crash, kill, full disk — ends in a torn frame: a partial length header, checksum field, or payload. `recover_file()` makes the repair a contract instead of a convention: it seeks to the stream's start, scans with the same deframer normal reads use, and reports how many frames are intact, the exact absolute offset to truncate to, and how the scan ended.
+A journal that stopped mid-append — crash, kill, full disk — ends in a torn frame: a partial length header, checksum field, or payload. `recover_file()` (and single-pass visitor `recover_file_with()`, which reuses a caller `&mut Vec<u8>` scratch buffer while yielding each intact `ReadFrame<'_>` to rebuild in-memory indexes in the same read pass) makes the repair a contract instead of a convention: it seeks to the stream's start, scans with the same deframer normal reads use, and reports how many frames are intact, the exact absolute offset to truncate to, and how the scan ended.
 
 ```rust
 use flatstream::{recover_file, DefaultDeframer, RecoveryEnd, Result};
@@ -876,20 +877,21 @@ A complete but corrupted length header can still declare a large in-bounds paylo
 
 ### Journal Manifests (Headerless Stream Sets)
 
-Because `flatstream` wire streams carry no in-band stream header or magic bytes (`docs/WIRE_FORMAT_SPEC.md`), persistent journals store a sibling `MANIFEST` file as the sole source of truth for framing generation, checksum algorithm and byte width (`checksum_width`), application schema generation, and per-segment lifecycle state (`SegmentState::Active` vs. `SegmentState::Sealed { byte_len, content_hash }`).
+Because `flatstream` wire streams carry no in-band stream header or magic bytes (`docs/WIRE_FORMAT_SPEC.md`), persistent journals store a sibling `MANIFEST` file as the sole source of truth for framing generation, checksum algorithm and byte width (`checksum_width`), application schema generation, and per-segment lifecycle state (`SegmentState::Active` vs. `SegmentState::Sealed { byte_len, content_hash }`, where `content_hash: Option<u64>` optionally records a whole-file CRC-32/ISO-HDLC digest).
 
-`flatstream::manifest` (re-exported at the crate root; binary layout and design details in `docs/DESIGN_v2_9.md` §3) provides deterministic `MANIFEST` v1 binary encoding with unconditional domain-separated CRC-32/ISO-HDLC header and trailer checks (`"flatstream.manifest.v1"`):
+Core domain types (`Manifest`, `SegmentEntry`, `SegmentState`, `SequenceRange`, `FramingProfile`, `HasFramingProfile`, and `ChecksumAlgoId`) are re-exported at the crate root, while rolling digest and directory-durability helpers (`DigestWriter`, `SegmentDigest`, `sync_dir`, `compute_file_digest`, `compute_slice_digest`) live under `flatstream::manifest` (binary layout and design details in `docs/DESIGN_v2_9.md` §3):
 
 - **Pre-read strategy verification**: Call `Manifest::verify_strategy` for homogeneous journals (verifies manifest invariants plus every segment's framing profile and schema generation), or `Manifest::verify_defaults` paired with per-segment `SegmentEntry::verify_strategy` when replaying multi-generation segment sets.
-- **Sealing, retirement, and state-aware recovery**: `Manifest::seal_segment_file` computes a segment's final `byte_len` and whole-file CRC-32/ISO-HDLC `content_hash` and transitions it from `Active` to `Sealed`; `Manifest::remove_segment` retires old segments (e.g. during storage-budget enforcement). On reopen, `SegmentEntry::recover_segment_file` verifies `Sealed` segments (`byte_len`, `content_hash`, `CleanEof`, and optional `frame_count`) in a single streaming read pass without ever truncating them, and runs `recover_file` on `Active` segments — truncating and calling `File::sync_all()` only on a `RecoveryEnd::TornTail`.
-- **Crash-safe atomic persistence**: `Manifest::write_to_dir` and `Manifest::update_in_dir` write `MANIFEST.tmp`, call `File::sync_all()`, atomically rename over `MANIFEST`, and call `sync_dir` (which issues `File::open(dir)?.sync_all()` on Unix and is a documented best-effort no-op on non-Unix platforms after file-level `sync_all` + `rename`).
+- **Zero-reread sealing, single-pass recovery, and orphan reconciliation**: Wrap active segment writers in `flatstream::manifest::DigestWriter` to compute `(byte_len, content_hash)` inline while writing (forwarding `Write::write_vectored` and `Durable`) and seal at rotation in `O(1)` via `Manifest::seal_segment` without re-reading the segment file from disk. Always create and `sync_all` new segment files *before* `add_active_segment` + `write_to_dir`, and retire old segments via `remove_segment` + `write_to_dir` *before* unlinking the file and calling `manifest::sync_dir`. On reopen, call `Manifest::recover_dir`, verify strategy (`Manifest::verify_strategy` or `Manifest::verify_defaults`, confirming `app_id` before unlinking anything), call `Manifest::purge_untracked_files` (reconciling any orphan files left by crashes in create or retire windows), and run `SegmentEntry::recover_segment_file_with` to verify `Sealed` segments and repair `Active` torn tails in one pass with one caller-owned scratch buffer.
+- **Crash-safe atomic persistence**: `Manifest::write_to_dir` writes `MANIFEST.tmp`, calls `File::sync_all()`, atomically renames over `MANIFEST`, and calls `manifest::sync_dir` (`File::open(dir)?.sync_all()` on Unix; no-op in pure safe `std` on Windows NTFS where directory-handle/write-through rename flush requires Win32 FFI outside `#![forbid(unsafe_code)]`).
 
 ```rust
+use flatstream::manifest::DigestWriter;
 use flatstream::{
     ChecksumDeframer, ChecksumFramer, Crc32, HasFramingProfile, Manifest, RecoveryEnd, Result,
     StreamWriter,
 };
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::BufWriter;
 
 fn main() -> Result<()> {
@@ -903,30 +905,49 @@ fn main() -> Result<()> {
     let framer = ChecksumFramer::new(Crc32::new());
     let deframer = ChecksumDeframer::new(Crc32::new()).with_max_frame_len(1 << 20);
 
-    // 1. Create a manifest, register segment 0 as Active, and persist durably.
-    let mut manifest = Manifest::new("my-journal", framer.framing_profile(), 1)
-        .with_default_schema_id("my.schema.v1");
-    let seg0_path = manifest.add_active_segment_default_name(0)?.file_path(&dir);
+    // 1. Materialize the empty segment file on disk first (Commit-Point Rule 1),
+    //    then register segment 0 as Active and persist MANIFEST durably.
+    let seg0_path = dir.join("00000000.seg");
+    let seg0_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&seg0_path)?;
+    seg0_file.sync_all()?;
+
+    let mut manifest = Manifest::new("my-journal", framer.framing_profile(), 1);
+    manifest.default_schema_id = "my.schema.v1".to_owned();
+    manifest.add_active_segment(0, "00000000.seg")?;
     manifest.write_to_dir(&dir)?;
 
-    // 2. Append frames and seal segment 0 with its final length and file digest.
-    {
-        let mut writer = StreamWriter::new(BufWriter::new(File::create(&seg0_path)?), framer);
+    // 2. Append frames through DigestWriter and seal segment 0 in O(1) without re-reading.
+    let digest = {
+        let mut writer = StreamWriter::new(DigestWriter::new(BufWriter::new(seg0_file)), &framer);
         writer.write(&"first-event")?;
         writer.sync_all()?;
-    }
-    manifest.seal_segment_file(&dir, 0)?.frame_count = Some(1);
+        writer.into_inner().into_parts().1
+    };
+    manifest
+        .seal_segment(0, digest.byte_len(), Some(digest.content_hash()))?
+        .frame_count = Some(1);
     manifest.write_to_dir(&dir)?;
 
     // 3. Reopen: clean up any leftover MANIFEST.tmp, validate strategy & schema
-    //    before constructing a reader, and verify/recover each segment.
+    //    (verifying `app_id` before unlinking anything), purge untracked segment
+    //    files, and verify/replay segments in a single pass.
     let reopened = Manifest::recover_dir(&dir)?;
     reopened.verify_strategy("my-journal", &deframer, 1)?;
+    reopened.purge_untracked_files(&dir, |name| name.ends_with(".seg"))?;
+    let mut scratch = Vec::new();
+    let mut frames_seen = 0usize;
     for entry in &reopened.segments {
-        let report = entry.recover_segment_file(&dir, deframer, 1)?;
+        let report = entry.recover_segment_file_with(&dir, &deframer, 1, &mut scratch, |_frame| {
+            frames_seen += 1;
+            Ok(())
+        })?;
         assert_eq!(report.end, RecoveryEnd::CleanEof);
         assert_eq!(report.frames, 1);
     }
+    assert_eq!(frames_seen, 1);
 
     std::fs::remove_dir_all(&dir)?;
     Ok(())

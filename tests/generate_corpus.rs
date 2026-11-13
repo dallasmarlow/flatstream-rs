@@ -1,4 +1,9 @@
+#[path = "harness/common.rs"]
+mod common;
+
+use common::{golden_corpus_payloads, read_hex_corpus};
 use flatbuffers::FlatBufferBuilder;
+use flatstream::manifest::FRAMING_GENERATION_V2;
 use flatstream::*;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -14,22 +19,6 @@ fn to_hex(bytes: &[u8]) -> String {
     }
     out.push('\n');
     out
-}
-
-fn from_hex_file(path: &Path) -> Vec<u8> {
-    let text = fs::read_to_string(path).unwrap();
-    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(digits.len().is_multiple_of(2));
-    digits
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let hi = (pair[0] as char).to_digit(16).unwrap();
-            let lo = (pair[1] as char).to_digit(16).unwrap();
-            (hi * 16 + lo) as u8
-        })
-        .collect()
 }
 
 fn build_telemetry_vector_payload(tick: usize) -> Vec<u8> {
@@ -96,7 +85,7 @@ fn frame_multi<F: Framer>(framer: &F, payloads: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn write_golden_set<F: Framer>(dir: &Path, prefix: &str, framer: &F, cases: &[(&str, &[u8])]) {
+fn write_golden_set<F: Framer>(dir: &Path, prefix: &str, framer: &F, cases: &[(&str, Vec<u8>)]) {
     for (label, payload) in cases {
         let mut out = Vec::new();
         framer.frame_and_write(&mut out, payload).unwrap();
@@ -135,14 +124,7 @@ fn generate_corpus_files() {
     let dir = PathBuf::from("tests/corpus");
     fs::create_dir_all(&dir).unwrap();
 
-    let mut builder = FlatBufferBuilder::with_capacity(1024);
-    let data = builder.create_vector(&vec![0u8; 1024]);
-    builder.finish(data, None);
-    let cases = [
-        ("empty", &b""[..]),
-        ("small", &b"abc"[..]),
-        ("medium", builder.finished_data()),
-    ];
+    let cases = golden_corpus_payloads();
 
     write_golden_set(&dir, "default", &DefaultFramer, &cases);
     #[cfg(feature = "xxhash")]
@@ -167,11 +149,11 @@ fn seed_fuzz_corpus() {
     // 1. Golden `tests/corpus/*.hex` files decoded to raw wire bytes.
     let corpus_dir = Path::new("tests/corpus");
     for label in ["empty", "small", "medium"] {
-        let bytes = from_hex_file(&corpus_dir.join(format!("default_{label}.hex")));
+        let bytes = read_hex_corpus(&corpus_dir.join(format!("default_{label}.hex")));
         plain_seeds.push((format!("golden_default_{label}.bin"), bytes));
 
         for algo in ["xxhash64", "crc32", "crc16"] {
-            let cbytes = from_hex_file(&corpus_dir.join(format!("{algo}_{label}.hex")));
+            let cbytes = read_hex_corpus(&corpus_dir.join(format!("{algo}_{label}.hex")));
             checksum_seeds.push((format!("golden_{algo}_{label}.bin"), cbytes.clone()));
             plain_seeds.push((format!("cross_{algo}_{label}.bin"), cbytes));
         }
@@ -211,19 +193,45 @@ fn seed_fuzz_corpus() {
         plain_table_stream,
     ));
 
-    // Valid encoded Manifest seed for `Manifest::decode` fuzzing.
-    let mut manifest = Manifest::new("flatstream.fuzz.seed", FramingProfile::crc32(), 1)
-        .with_default_schema_id("telemetry.v1");
-    let seg = manifest.add_active_segment(1, "000001.flat").unwrap();
-    seg.sequence_range = Some(SequenceRange::new(0, 2).unwrap());
-    seg.frame_count = Some(3);
-    seg.state = SegmentState::Sealed {
-        byte_len: 192,
-        content_hash: 0xCBF4_3926,
-    };
+    // Valid encoded Manifest seed for `Manifest::decode` fuzzing (covers Sealed
+    // with content_hash, Sealed without content_hash, and Active entries).
+    let crc32_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Crc32, 4);
+    let mut manifest = Manifest::new("flatstream.fuzz.seed", crc32_profile, 1);
+    manifest.default_schema_id = "telemetry.v1".to_owned();
+    manifest.add_active_segment(1, "00000001.seg").unwrap();
+    {
+        let seg1 = manifest.seal_segment(1, 192, Some(0xCBF4_3926)).unwrap();
+        seg1.sequence_range = Some(SequenceRange::new(0, 2).unwrap());
+        seg1.frame_count = Some(3);
+    }
+    manifest.add_active_segment(2, "00000002.seg").unwrap();
+    {
+        let seg2 = manifest.seal_segment(2, 96, None).unwrap();
+        seg2.sequence_range = Some(SequenceRange::new(3, 4).unwrap());
+        seg2.frame_count = Some(2);
+    }
+    manifest.add_active_segment(3, "00000003.seg").unwrap();
     let manifest_bytes = manifest.encode().unwrap();
     assert_eq!(Manifest::decode(&manifest_bytes).unwrap(), manifest);
     plain_seeds.push(("manifest_valid_v1.bin".to_string(), manifest_bytes));
+
+    let mut tag1_manifest = Manifest::new("app", crc32_profile, 1);
+    tag1_manifest.add_active_segment(1, "00000001.seg").unwrap();
+    tag1_manifest.seal_segment(1, 64, None).unwrap();
+    plain_seeds.push((
+        "manifest_sealed_tag1.bin".to_string(),
+        tag1_manifest.encode().unwrap(),
+    ));
+
+    let mut tag2_manifest = Manifest::new("app", crc32_profile, 1);
+    tag2_manifest.add_active_segment(1, "00000001.seg").unwrap();
+    tag2_manifest
+        .seal_segment(1, 64, Some(0xCBF4_3926))
+        .unwrap();
+    plain_seeds.push((
+        "manifest_sealed_tag2.bin".to_string(),
+        tag2_manifest.encode().unwrap(),
+    ));
 
     #[cfg(feature = "xxhash")]
     push_checksum_telemetry_seeds(

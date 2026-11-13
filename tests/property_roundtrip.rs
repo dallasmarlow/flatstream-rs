@@ -1,17 +1,11 @@
+#[path = "harness/common.rs"]
+mod common;
+
+use common::StrRoot;
 use flatstream::framing::FramerExt;
 use flatstream::*;
 use proptest::prelude::*;
 use std::io::Cursor;
-
-// Typed reading property tests using simple string roots
-struct StrRoot;
-
-impl<'a> StreamDeserialize<'a> for StrRoot {
-    type Root = &'a str;
-    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
-        flatbuffers::root::<&'a str>(payload).map_err(Error::from)
-    }
-}
 
 proptest! {
     #[test]

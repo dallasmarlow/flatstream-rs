@@ -1,5 +1,9 @@
 //! Memory reclamation policies for `StreamWriter` and `StreamReader`.
 //!
+//! Scope: pure buffer-reclamation heuristics ([`MemoryPolicy`]) and monotonic
+//! clock injection ([`Clock`]); actual builder replacement and deferred reader
+//! buffer shrinking live in [`writer`](crate::writer) and [`reader`](crate::reader).
+//!
 //! # The High-Water Mark Problem
 //!
 //! Standard `FlatBufferBuilder`s (and the reader's internal buffer) grow to
@@ -309,6 +313,8 @@ impl<C: Clock> MemoryPolicy for AdaptiveWatermarkPolicy<C> {
         }
 
         let count_ok = overprovisioned && self.messages_since_over >= self.messages_to_wait;
+        // `last_over_seen_at` was cleared to `None` in the `!overprovisioned`
+        // branch above, so `time_ok` can only be `true` while `overprovisioned`.
         let time_ok = match (self.cooldown, self.last_over_seen_at, now) {
             (Some(cd), Some(t0), Some(t1)) => t1.saturating_sub(t0) >= cd,
             _ => false,
@@ -367,8 +373,9 @@ impl SizeThresholdPolicy {
     /// Default consecutive-small count before firing.
     pub const DEFAULT_MESSAGES_TO_WAIT: u32 = 8;
 
-    /// Creates a `SizeThresholdPolicy` that arms after a message of at least `grow_above_bytes`
-    /// and reclaims after `messages_to_wait` consecutive messages of at most `shrink_below_bytes`.
+    /// Creates a `SizeThresholdPolicy` that arms after a message strictly larger than
+    /// `grow_above_bytes` (`>`) and reclaims after `messages_to_wait` consecutive
+    /// messages strictly smaller than `shrink_below_bytes` (`<`).
     #[must_use]
     pub const fn new(
         grow_above_bytes: usize,

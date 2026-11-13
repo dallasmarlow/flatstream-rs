@@ -1,7 +1,7 @@
-// To build this example:
-// 1) Install flatc
-// 2) Run: flatc --rust -o examples/generated examples/schemas/telemetry.fbs
-// 3) cargo run --example typed_reading_flatc_example --features flatc_example
+// Run with checked-in bindings:
+//   cargo run --example typed_reading_flatc_example --features flatc_example
+// To regenerate `examples/generated/telemetry_generated.rs` after editing the schema:
+//   flatc --rust -o examples/generated examples/schemas/telemetry.fbs
 
 #![cfg(feature = "flatc_example")]
 
@@ -9,7 +9,7 @@ use flatbuffers::FlatBufferBuilder;
 use flatstream::*;
 use std::io::Cursor;
 
-// Generated module path from step (2). Do not check generated code into the repo.
+// Checked-in `flatc` bindings generated from `examples/schemas/telemetry.fbs`.
 mod generated {
     pub mod telemetry_generated {
         #![allow(unused_imports)]

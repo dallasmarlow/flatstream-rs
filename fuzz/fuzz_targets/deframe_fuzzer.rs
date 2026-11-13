@@ -2,9 +2,8 @@
 mod common;
 
 use common::{assert_parity, MAX_FRAME_LEN};
-use flatstream::{
-    compute_slice_digest, DefaultDeframer, DeframerExt, TableRootValidator, MANIFEST_CRC_DOMAIN,
-};
+use flatstream::manifest::{compute_slice_digest, MANIFEST_CRC_DOMAIN};
+use flatstream::{DefaultDeframer, DeframerExt, TableRootValidator};
 use libfuzzer_sys::fuzz_target;
 
 fn manifest_crc32(body: &[u8]) -> u32 {
@@ -41,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(manifest) = flatstream::Manifest::decode(&stamped) {
             assert!(manifest.validate().is_ok());
             let reencoded = manifest.encode().unwrap();
+            assert_eq!(reencoded, stamped);
             let redecoded = flatstream::Manifest::decode(&reencoded).unwrap();
             assert_eq!(manifest, redecoded);
         }

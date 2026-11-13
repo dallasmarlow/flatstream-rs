@@ -1,6 +1,100 @@
-//! Defines the `Checksum` trait and concrete implementations.
+//! Per-frame checksum strategies ([`Checksum`]) and manifest algorithm
+//! identifiers ([`ChecksumAlgoId`]).
+//!
+//! Scope: pure byte-slice hashing, little-endian field serialization up to 8
+//! bytes, and canonical algorithm identity. Unlike [`Validator`](crate::Validator)
+//! (which requires `Send + Sync` so dynamic [`CompositeValidator`](crate::CompositeValidator)
+//! chains can share across threads), `Checksum` carries no thread-safety
+//! supertrait because built-in checksums are stateless zero-sized types and
+//! `ChecksumFramer` / `ChecksumDeframer` inherit `Send + Sync` automatically
+//! whenever `C` does.
 
 use crate::error::{Error, Result};
+
+/// Per-frame checksum algorithm identifier recorded in a [`Manifest`](crate::Manifest).
+///
+/// Canonical identifier table (`docs/WIRE_FORMAT_SPEC.md` §5):
+/// - `0` = [`ChecksumAlgoId::None`] (`checksum_width = 0`)
+/// - `1` = [`ChecksumAlgoId::XxHash64`] (`checksum_width = 8`)
+/// - `2` = [`ChecksumAlgoId::Crc32`] (`checksum_width = 4`)
+/// - `3` = [`ChecksumAlgoId::Crc16`] (`checksum_width = 2`)
+/// - `4..=127` = reserved (rejected on decode and validation)
+/// - `128..=255` = [`ChecksumAlgoId::Custom`] (application-private, `checksum_width <= 8`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChecksumAlgoId {
+    /// No per-frame checksum (`width = 0`).
+    None,
+    /// XXH3-64 (`width = 8`).
+    XxHash64,
+    /// CRC-32/ISO-HDLC (`width = 4`).
+    Crc32,
+    /// CRC-16/XMODEM (`width = 2`).
+    Crc16,
+    /// Application-private algorithm identifier (`128..=255`).
+    Custom(u8),
+}
+
+impl ChecksumAlgoId {
+    /// Numeric wire/manifest identifier for this algorithm.
+    #[inline]
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::XxHash64 => 1,
+            Self::Crc32 => 2,
+            Self::Crc16 => 3,
+            Self::Custom(id) => id,
+        }
+    }
+
+    /// Parses a numeric algorithm identifier, rejecting reserved IDs (`4..=127`).
+    pub fn from_id(id: u8) -> Result<Self> {
+        match id {
+            0 => Ok(Self::None),
+            1 => Ok(Self::XxHash64),
+            2 => Ok(Self::Crc32),
+            3 => Ok(Self::Crc16),
+            128..=255 => Ok(Self::Custom(id)),
+            4..=127 => Err(Error::invalid_frame(
+                "reserved checksum algorithm id in manifest (4..=127)",
+            )),
+        }
+    }
+
+    /// Normative on-wire byte width for built-in algorithms, or `None` for `Custom`.
+    #[inline]
+    #[must_use]
+    pub const fn expected_width(self) -> Option<u8> {
+        match self {
+            Self::None => Some(0),
+            Self::XxHash64 => Some(8),
+            Self::Crc32 => Some(4),
+            Self::Crc16 => Some(2),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Validates that `checksum_width <= 8` and matches the algorithm's normative width.
+    pub fn validate_width(self, checksum_width: u8) -> Result<()> {
+        if checksum_width > 8 {
+            return Err(Error::invalid_frame(
+                "manifest checksum_width exceeds 8-byte maximum",
+            ));
+        }
+        if matches!(self, Self::Custom(id) if id < 128) {
+            return Err(Error::invalid_frame(
+                "custom checksum algorithm id must be in 128..=255",
+            ));
+        }
+        if self.expected_width().is_some_and(|w| checksum_width != w) {
+            return Err(Error::invalid_frame(
+                "manifest checksum_width does not match built-in checksum algorithm",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// A trait for checksum algorithms.
 ///
@@ -62,14 +156,12 @@ pub trait Checksum {
 
     /// Returns the manifest algorithm identifier for this checksum strategy.
     ///
-    /// Built-in algorithms return their normative [`ChecksumAlgoId`](crate::manifest::ChecksumAlgoId)
-    /// (`None`, `XxHash64`, `Crc32`, `Crc16`). Custom implementations default to
-    /// `ChecksumAlgoId::Custom(128)` and may override this method with their
-    /// chosen application-private identifier in `128..=255`.
-    #[inline]
-    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
-        crate::manifest::ChecksumAlgoId::Custom(128)
-    }
+    /// Built-in algorithms return their normative [`ChecksumAlgoId`]
+    /// (`None`, `XxHash64`, `Crc32`, `Crc16`). Custom implementations must
+    /// explicitly choose an application-private identifier in
+    /// `ChecksumAlgoId::Custom(128..=255)` so two distinct custom algorithms
+    /// never silently share a default manifest tag.
+    fn algo_id(&self) -> ChecksumAlgoId;
 }
 
 /// The value mask a `size`-byte wire field can carry: low `8 * size` bits.
@@ -90,7 +182,7 @@ pub struct XxHash64;
 
 #[cfg(feature = "xxhash")]
 impl XxHash64 {
-    /// Creates a new `XxHash64` checksum instance.
+    /// Stateless const constructor (equivalent to the unit literal `XxHash64`).
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -107,8 +199,8 @@ impl Checksum for XxHash64 {
     }
 
     #[inline]
-    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
-        crate::manifest::ChecksumAlgoId::XxHash64
+    fn algo_id(&self) -> ChecksumAlgoId {
+        ChecksumAlgoId::XxHash64
     }
 }
 
@@ -126,7 +218,7 @@ pub struct Crc32;
 
 #[cfg(feature = "crc32")]
 impl Crc32 {
-    /// Creates a new `Crc32` checksum instance.
+    /// Stateless const constructor (equivalent to the unit literal `Crc32`).
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -143,8 +235,8 @@ impl Checksum for Crc32 {
     }
 
     #[inline]
-    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
-        crate::manifest::ChecksumAlgoId::Crc32
+    fn algo_id(&self) -> ChecksumAlgoId {
+        ChecksumAlgoId::Crc32
     }
 }
 
@@ -159,7 +251,7 @@ pub struct Crc16;
 
 #[cfg(feature = "crc16")]
 impl Crc16 {
-    /// Creates a new `Crc16` checksum instance.
+    /// Stateless const constructor (equivalent to the unit literal `Crc16`).
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -176,8 +268,8 @@ impl Checksum for Crc16 {
     }
 
     #[inline]
-    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
-        crate::manifest::ChecksumAlgoId::Crc16
+    fn algo_id(&self) -> ChecksumAlgoId {
+        ChecksumAlgoId::Crc16
     }
 }
 
@@ -190,7 +282,7 @@ impl Checksum for Crc16 {
 pub struct NoChecksum;
 
 impl NoChecksum {
-    /// Creates a new `NoChecksum` instance.
+    /// Stateless const constructor (equivalent to the unit literal `NoChecksum`).
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -210,8 +302,8 @@ impl Checksum for NoChecksum {
     }
 
     #[inline]
-    fn algo_id(&self) -> crate::manifest::ChecksumAlgoId {
-        crate::manifest::ChecksumAlgoId::None
+    fn algo_id(&self) -> ChecksumAlgoId {
+        ChecksumAlgoId::None
     }
 }
 
@@ -351,6 +443,10 @@ mod tests {
             fn calculate(&self, payload: &[u8]) -> u64 {
                 0xABCD_0000 | payload.iter().map(|&byte| byte as u64).sum::<u64>()
             }
+
+            fn algo_id(&self) -> ChecksumAlgoId {
+                ChecksumAlgoId::Custom(128)
+            }
         }
 
         let err = Sum8.verify(0, b"abc").unwrap_err();
@@ -375,6 +471,10 @@ mod tests {
 
             fn calculate(&self, payload: &[u8]) -> u64 {
                 payload.iter().map(|&byte| byte as u64).sum()
+            }
+
+            fn algo_id(&self) -> ChecksumAlgoId {
+                ChecksumAlgoId::Custom(129)
             }
         }
 

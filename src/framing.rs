@@ -1,6 +1,11 @@
 //! Framing ([`Framer`]) and deframing ([`Deframer`] over [`std::io::Read`],
 //! [`SliceDeframer`] over borrowed `&[u8]` slices) strategies and composable
 //! bounds, validation, and observer adapters.
+//!
+//! Scope: single-frame wire encoding and decoding (`[4B LE len | C::SIZE checksum | payload]`).
+//! Stream position accounting, builder reuse, durability checkpoints, and torn-tail
+//! recovery live in [`writer`](crate::writer), [`reader`](crate::reader), and
+//! [`recover`](mod@crate::recover).
 
 use crate::checksum::Checksum;
 use crate::error::{Error, Result};
@@ -130,6 +135,13 @@ pub trait Framer {
     fn frame_and_write<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()>;
 }
 
+impl<F: Framer + ?Sized> Framer for &F {
+    #[inline]
+    fn frame_and_write<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()> {
+        (**self).frame_and_write(writer, payload)
+    }
+}
+
 /// The default framing strategy: `[4-byte length | payload]`
 ///
 /// When to use: Highest throughput baseline when you don't need integrity checks.
@@ -214,6 +226,8 @@ impl<C: Checksum> Framer for ChecksumFramer<C> {
         // register stores (no memcpy call). Payload bytes are never copied;
         // the zero-copy guarantee concerns the payload, not the 4–12 header
         // bytes.
+        // Invariant: `header` is 12 bytes (`4 + 8`), relying on `C::SIZE <= 8`
+        // enforced at compile time in `ChecksumFramer::new` (no `Default` impl).
         let mut header = [0u8; 12];
         header[..4].copy_from_slice(&payload_len.to_le_bytes());
         let checksum_field: &mut [u8; 8] = (&mut header[4..12]).try_into().unwrap();
@@ -273,6 +287,12 @@ fn check_frame_len(payload_len: usize, max: usize) -> Result<()> {
 /// Reads `payload_len` bytes into the front of `buffer`, growing (and
 /// zero-initializing) it only when the high-water mark rises. A partial
 /// payload is `ErrorKind::UnexpectedEof`; other I/O errors propagate intact.
+///
+/// Cross-module invariant: `buffer.len()` tracks the initialized high-water
+/// mark across calls (`StreamReader::with_capacity` leaves `len == 0`, and
+/// `ReaderMemoryPolicy::before_read` calls `buffer.clear()` before shrinking),
+/// so `resize` zeroes only newly grown tail bytes and callers must always slice
+/// `&buffer[..payload_len]`.
 #[inline(always)]
 fn read_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>, payload_len: usize) -> Result<()> {
     if payload_len > buffer.len() {
@@ -372,6 +392,27 @@ pub trait Deframer {
     ) -> Result<Option<usize>>;
 }
 
+impl<D: Deframer + ?Sized> Deframer for &D {
+    #[inline]
+    fn read_and_deframe<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        (**self).read_and_deframe(reader, buffer)
+    }
+
+    #[inline]
+    fn read_after_length<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+        payload_len: usize,
+    ) -> Result<Option<usize>> {
+        (**self).read_after_length(reader, buffer, payload_len)
+    }
+}
+
 /// Marker for deframers whose failed reads may be retried from the same source
 /// offset with the same instance.
 ///
@@ -381,6 +422,8 @@ pub trait Deframer {
 /// deframers opt in only when rewinding the source is sufficient to restore the
 /// decode state after that partial-frame failure.
 pub trait RetrySafeDeframer: Deframer {}
+
+impl<D: RetrySafeDeframer + ?Sized> RetrySafeDeframer for &D {}
 
 /// A trait that defines how a message is deframed directly from a borrowed byte
 /// slice (`&[u8]`) without copying payload bytes into an intermediate buffer.
@@ -395,6 +438,13 @@ pub trait RetrySafeDeframer: Deframer {}
 /// file with `std::fs::read` and then slice-reading it is *not* end-to-end
 /// copy-free because `fs::read` already copied the file into heap memory.
 ///
+/// **Adapter composition**: Dual-path deframers (`DefaultDeframer`,
+/// `ChecksumDeframer`) gain `.with_validator(..)` and `.observed(..)` via
+/// [`DeframerExt`]. Custom types that implement *only* `SliceDeframer` (without
+/// [`Deframer`]) wrap directly via [`ValidatingDeframer::new`] and
+/// [`ObserverDeframer::new`] (`DeframerExt` stays bounded on `Deframer + Sized`
+/// so dual-path types never face trait-method ambiguity).
+///
 /// Implementations must consume at most one frame per call, must not read ahead
 /// into the next frame, and may return `Ok(None)` only when `*pos == src.len()`
 /// (zero bytes consumed at a clean frame boundary).
@@ -407,6 +457,13 @@ pub trait SliceDeframer {
     /// EOF anywhere inside a frame advances `*pos` to `src.len()` and returns
     /// `ErrorKind::UnexpectedEof`.
     fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>>;
+}
+
+impl<D: SliceDeframer + ?Sized> SliceDeframer for &D {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        (**self).deframe_slice(src, pos)
+    }
 }
 
 /// The default deframing strategy for `[4-byte length | payload]` streams.
@@ -565,6 +622,8 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
         // from a torn header — a plain `read_exact` over the merged header
         // could not tell those apart (spec §6). `C::SIZE` keeps the header
         // length statically known, so the reads compile to plain loads.
+        // Invariant: `header` is 12 bytes (`4 + 8`), relying on `C::SIZE <= 8`
+        // enforced at compile time in `ChecksumDeframer::new` (no `Default` impl).
         let mut header = [0u8; 12];
         let Some(()) = read_header(reader, &mut header[..4 + C::SIZE])? else {
             return Ok(None);

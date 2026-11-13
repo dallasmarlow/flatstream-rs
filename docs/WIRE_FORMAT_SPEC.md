@@ -61,7 +61,7 @@ Known-answer vectors (input = ASCII `"123456789"`; use these to validate a forei
 | CRC-32/ISO-HDLC | `0xCBF43926` |
 | XXH3-64 | `0x72DCB18B67A17DFF` |
 
-When an application persists framing metadata in an out-of-band `MANIFEST` (`flatstream::manifest::ChecksumAlgoId`, `docs/DESIGN_v2_9.md` §3), the canonical 1-byte algorithm identifiers and required `checksum_width` values are:
+When an application persists framing metadata in an out-of-band `MANIFEST` (`flatstream::ChecksumAlgoId`, re-exported at `flatstream::manifest::ChecksumAlgoId`; `docs/DESIGN_v2_9.md` §3), the canonical 1-byte algorithm identifiers and required `checksum_width` values are:
 
 | `checksum_algo_id` | Variant | `checksum_width` (bytes) |
 |---|---|---|
@@ -76,8 +76,9 @@ Notes:
 - **The CRC-32 is ISO-HDLC, not CRC-32C/Castagnoli** (Castagnoli's KAT is `0xE3069283`). A previous revision of this document misnamed the algorithm and its reference reader used the Castagnoli table — a reader built from that revision cannot validate these streams. The KAT table above is normative and is pinned by `known_answer_vectors` in `src/checksum.rs`.
 - In the Rust implementation, the concrete algorithms are `Crc16` (XMODEM), `Crc32` (ISO-HDLC via `crc32fast`), and `XxHash64` (XXH3-64). Values are cast to `u64` internally but written with their exact on-wire width (2/4/8 bytes, little-endian).
 - Custom Rust `Checksum` implementations may declare any exact width from 0
-  through 8 bytes. Additional algorithms (CRC-32C, for example) are new
-  out-of-band strategies, never redefinitions of an existing algorithm.
+  through 8 bytes and must explicitly report a `ChecksumAlgoId::Custom(128..=255)`
+  identifier via `Checksum::algo_id`. Additional algorithms (CRC-32C, for example)
+  are new out-of-band strategies, never redefinitions of an existing algorithm.
 
 ## 6. Reader State Machine (Informative)
 

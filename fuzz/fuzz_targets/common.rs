@@ -1,5 +1,6 @@
 use flatstream::{
-     recover, Deframer, ErrorKind, RecoveryEnd, SliceDeframer, SliceReader, StreamReader,
+    recover_with, Deframer, ErrorKind, FrameReceipt, RecoveryEnd, SliceDeframer, SliceReader,
+    StreamReader,
 };
 use std::io::Cursor;
 
@@ -57,7 +58,7 @@ pub fn same_error_kind(a: &ErrorKind, b: &ErrorKind) -> bool {
 pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: D) {
     let mut stream_reader = StreamReader::new(Cursor::new(data), deframer);
     let mut slice_reader = SliceReader::new(data, deframer);
-    let mut frames_read = 0u64;
+    let mut expected_frames: Vec<FrameReceipt> = Vec::new();
     let mut last_good_offset = 0u64;
 
     let terminal_err = loop {
@@ -69,12 +70,13 @@ pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: 
                 assert!(sf.payload.len() <= MAX_FRAME_LEN);
                 assert_eq!(sf.payload, bf.payload);
                 assert_eq!(sf.receipt, bf.receipt);
+                let receipt = sf.receipt;
                 assert_eq!(
                     stream_reader.bytes_consumed(),
                     slice_reader.bytes_consumed()
                 );
                 assert_eq!(stream_reader.is_poisoned(), slice_reader.is_poisoned());
-                frames_read += 1;
+                expected_frames.push(receipt);
                 last_good_offset = slice_reader.bytes_consumed();
             }
             (Ok(None), Ok(None)) => {
@@ -113,18 +115,32 @@ pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: 
         }
     };
 
-    match (terminal_err, recover(Cursor::new(data), deframer)) {
+    let mut scratch = Vec::new();
+    let mut recovered_receipts = Vec::new();
+    let rec_res = recover_with(Cursor::new(data), deframer, &mut scratch, |frame| {
+        let start = usize::try_from(frame.receipt.frame_start).unwrap();
+        let end = usize::try_from(frame.receipt.end()).unwrap();
+        assert_eq!(frame.payload, &data[end - frame.payload.len()..end]);
+        assert!(start < end);
+        recovered_receipts.push(frame.receipt);
+        Ok(())
+    });
+
+    match (terminal_err, rec_res) {
         (None, Ok(report)) => {
             assert_eq!(report.end, RecoveryEnd::CleanEof);
-            assert_eq!(report.frames, frames_read);
+            assert_eq!(report.frames, expected_frames.len() as u64);
+            assert_eq!(recovered_receipts, expected_frames);
             assert_eq!(report.last_good_offset, data.len() as u64);
         }
         (Some(ErrorKind::UnexpectedEof), Ok(report)) => {
             assert_eq!(report.end, RecoveryEnd::TornTail);
-            assert_eq!(report.frames, frames_read);
+            assert_eq!(report.frames, expected_frames.len() as u64);
+            assert_eq!(recovered_receipts, expected_frames);
             assert_eq!(report.last_good_offset, last_good_offset);
         }
         (Some(ref reader_kind), Err(rec_err)) => {
+            assert_eq!(recovered_receipts, expected_frames);
             assert!(
                 same_error_kind(reader_kind, rec_err.kind()),
                 "Reader vs recover error mismatch: {:?} vs {:?}",

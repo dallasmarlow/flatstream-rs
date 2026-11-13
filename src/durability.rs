@@ -1,5 +1,9 @@
 //! Statically dispatched durability policies for [`StreamWriter`](crate::StreamWriter).
 //!
+//! Scope: file-level [`Durable`] sync traits and per-frame checkpoint cadence
+//! policies ([`SyncPolicy`]); sibling `MANIFEST` atomic rename and directory
+//! sync primitives live in [`manifest`](crate::manifest).
+//!
 //! Durability is deliberately separate from ordinary [`Write`]:
 //! `flush` only moves bytes through userspace buffers, while a durability
 //! checkpoint asks the underlying storage to persist them. Installing a policy
@@ -370,6 +374,7 @@ impl<W: Durable, P: SyncPolicy> SyncPolicyBackend<W> for Syncing<P> {
 }
 
 impl<P: SyncPolicy> Syncing<P> {
+    #[cold]
     pub(crate) fn checkpoint<W: Durable>(
         &mut self,
         sink: &mut W,

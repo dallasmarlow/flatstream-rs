@@ -1,9 +1,10 @@
 # Design Document: flatstream-rs v2.9 — Borrowed-Slice Reader, Normative Manifest Contract, and Benchmark Adjudications
 
-**Version:** 1.0
-**Status:** Implemented (`v0.2.9`)
+**Version:** 1.1
+**Status:** Implemented on `v0.2.9` branch (pre-release)
 **Author:** Dallas Marlow
 **Date:** 2026-11-09
+**Updated:** 2026-11-11
 
 ## 1. Overview
 
@@ -13,25 +14,31 @@ unchanged (`[u32 LE payload_len][optional checksum][payload]`,
 `docs/WIRE_FORMAT_SPEC.md`):
 
 1. **Borrowed-slice reader (`SliceDeframer`, `SliceReader`, `SliceMessages`,
-   `SliceTypedMessages`)** — parses complete wire streams directly over a
-   borrowed `&'src [u8]` slice (such as an `mmap` region or an already-resident
-   buffer), yielding `&'src [u8]` payload subslices with zero payload copies and
-   zero heap allocations from the first frame while preserving full state-machine
-   parity with `StreamReader`.
-2. **Normative manifest contract (`flatstream::manifest`)** — provides a
-   deterministic, domain-separated CRC-32/ISO-HDLC protected `MANIFEST` format
-   and crash-safe persistence lifecycle (`Manifest`, `FramingProfile`,
-   `ChecksumAlgoId`, `HasFramingProfile`, `SegmentEntry`, `SegmentState`,
-   `SequenceRange`) so persistent journals and segment sets never open a
-   headerless stream under the wrong framing, checksum width, or schema
-   generation.
+   `SliceTypedMessages`) and shared `&T` strategy impls** — parses complete wire
+   streams directly over a borrowed `&'src [u8]` slice (such as an `mmap` region
+   or an already-resident buffer), yielding `&'src [u8]` payload subslices with
+   zero payload copies and zero heap allocations from the first frame while
+   preserving full state-machine parity with `StreamReader`. Blanket `&T` impls
+   on `Framer`, `Deframer`, `RetrySafeDeframer`, and `SliceDeframer` let callers
+   share non-`Copy` composed strategies across readers, writers, and recovery.
+2. **Normative manifest contract (`flatstream::manifest`) and single-pass
+   recovery (`recover_with`, `recover_file_with`)** — provides a deterministic,
+   domain-separated CRC-32/ISO-HDLC protected `MANIFEST` v1 format, rolling
+   write-time segment hashing (`SegmentDigest`, `DigestWriter`), `O(1)` segment
+   sealing (`Manifest::seal_segment` with optional `content_hash`), single-pass
+   visitor recovery reusing caller `&mut Vec<u8>` scratch
+   (`SegmentEntry::recover_segment_file_with`), and self-healing reopen orphan
+   reconciliation (`Manifest::contains_file`, `Manifest::purge_untracked_files`)
+   so persistent journals and segment sets never open a headerless stream under
+   the wrong framing, checksum width, or schema generation.
 3. **Writer fault-injection harness, fuzz hardening, and API hygiene** — adds
    deterministic partial-write, interrupted-write, and mid-frame error sweeps
    (`FaultyWriter` in `tests/harness/faulty_writer.rs`, exercised in
-   `tests/io_fault_injection.rs`), `StreamReader` / `SliceReader` / `recover`
-   parity and CRC-repaired manifest fuzzing (`fuzz/`, `fuzz/dictionary.dict`),
-   crate-wide `#![warn(missing_docs)]` (enforced under `rustdoc -D warnings`),
-   and MSRV `1.99.0`.
+   `tests/io_fault_injection.rs`), `StreamReader` / `SliceReader` / `recover` /
+   `recover_with` parity and canonical CRC-repaired manifest fuzzing (`fuzz/`,
+   `fuzz/dictionary.dict`), `O(1)` scalar `Debug` across `StreamWriter`,
+   `SegmentEntry`, and `DigestWriter`, crate-wide `#![warn(missing_docs)]`
+   (enforced under `rustdoc -D warnings`), and MSRV `1.99.0`.
 4. **Empirical baseline refresh and API adjudications** — refreshes pinned
    Gungraun instruction counts (`FINDINGS_POSITION_ACCOUNTING.md`,
    `FINDINGS_SYNC_POLICY.md`, `FINDINGS_STATIC_MEMORY_POLICY.md`), measures
@@ -116,7 +123,7 @@ instructions/frame (default) and `+54.34` instructions/frame (CRC-32) over bare
 
 ---
 
-## 3. Normative Manifest Contract (`src/manifest.rs`)
+## 3. Normative Manifest Contract (`src/manifest.rs`) and Single-Pass Recovery (`src/recover.rs`)
 
 ### 3.1 Why a Manifest Layer Instead of an In-Band Stream Header
 
@@ -127,12 +134,28 @@ mis-frame (`tests/wire_format_corpus.rs`). Persistent journals and segment sets
 solve this out-of-band by storing a normative `MANIFEST` file beside their
 segment files (`src/manifest.rs`).
 
+To keep the crate root focused and module dependencies strictly acyclic:
+- `ChecksumAlgoId` lives in `src/checksum.rs` (re-exported at crate root and in
+  `flatstream::manifest`), and `Checksum::algo_id(&self) -> ChecksumAlgoId` has
+  no default body so custom `Checksum` implementations must explicitly choose
+  `ChecksumAlgoId::Custom(128..=255)`.
+- Crate root (`src/lib.rs`) re-exports from `manifest` only the six core domain
+  types (`Manifest`, `SegmentEntry`, `SegmentState`, `SequenceRange`,
+  `FramingProfile`, `HasFramingProfile`); operational primitives (`DigestWriter`,
+  `SegmentDigest`, `sync_dir`, `compute_file_digest`, `compute_slice_digest`,
+  `validate_segment_file_name`) and format constants stay scoped under
+  `flatstream::manifest`.
+
 ### 3.2 Binary Layout and Integrity
 
 Every encoded v1 `Manifest` is deterministic (no timestamps, hostnames, or
-random bytes) and protected by two unconditional, domain-separated
-CRC-32/ISO-HDLC (`0xEDB8_8320`, domain `"flatstream.manifest.v1"`) checks
-compiled into the crate regardless of optional cargo features:
+random bytes; minimum valid encoded size `MIN_MANIFEST_BYTES = 33` for a 1-byte
+`app_id`, empty `default_schema_id`, and 0 segments) and protected by two
+unconditional, domain-separated CRC-32/ISO-HDLC (`0xEDB8_8320`, domain
+`"flatstream.manifest.v1"`) checks. When the `crc32` feature is enabled
+(default), CRC-32/ISO-HDLC updates dispatch to SIMD-accelerated
+`crc32fast::Hasher`; under `--no-default-features`, an unconditional `const`
+lookup table produces identical digests:
 
 ```text
 Header (12 bytes):
@@ -147,14 +170,15 @@ Body:
   default_schema_generation: u32 LE (>= 1)
   default_schema_id:         [u16 LE len][UTF-8 bytes]
   segment_count:             u32 LE
-  segments[segment_count]:
+  segments[segment_count] (min 26 bytes each):
     segment_id:              u64 LE
     file_name:               [u16 LE len][UTF-8 bytes] (single safe relative path component)
     framing:                 [framing_generation: u16 LE][checksum_algo: u8][checksum_width: u8]
     schema_generation:       u32 LE (>= 1)
     schema_id:               [u16 LE len][UTF-8 bytes]
-    state:                   u8 (0 = Active, 1 = Sealed)
-    [if state == Sealed]     byte_len: u64 LE, content_hash: u64 LE (whole-file CRC-32/ISO-HDLC)
+    state:                   u8 (0 = Active, 1 = Sealed len-only, 2 = Sealed len + content_hash)
+    [if state == 1 or 2]     byte_len: u64 LE
+    [if state == 2]          content_hash: u64 LE (whole-file CRC-32/ISO-HDLC zero-extended to u64)
     entry_flags:             u8 (bit 0 = has_seq_range, bit 1 = has_frame_count; bits 2..7 MBZ)
     [if has_seq_range]       first_seq: u64 LE, last_seq: u64 LE (first_seq <= last_seq)
     [if has_frame_count]     frame_count: u64 LE
@@ -165,21 +189,27 @@ Trailer (4 bytes):
     body_crc32:              u32 LE (CRC-32/ISO-HDLC over "flatstream.manifest.v1" || bytes[0..total_byte_len - 4])
 ```
 
-- **Header CRC before length trust:** `Manifest::decode` verifies `header_crc32`
-  over `bytes[0..8]` *before* trusting `total_byte_len`. A single-bit flip in
-  `total_byte_len` on a complete manifest is caught immediately as
-  `ErrorKind::ChecksumMismatch` rather than misclassified as a truncated file
-  (`UnexpectedEof`) or allowed to size an allocation.
+- **Header CRC before length trust, exact length before body CRC:**
+  `Manifest::decode` verifies `header_crc32` over `bytes[0..8]` *before* trusting
+  `total_byte_len` (so a single-bit flip in `total_byte_len` fails immediately as
+  `ErrorKind::ChecksumMismatch` rather than `UnexpectedEof` or an oversized
+  allocation), checks `bytes.len() < declared_total_len` (`UnexpectedEof`) and
+  `bytes.len() != declared_total_len` (`InvalidFrame` on trailing bytes), and
+  then verifies `body_crc32`. Encoding `SegmentState` directly as `0` (`Active`),
+  `1` (`Sealed` with `byte_len` only), and `2` (`Sealed` with `byte_len` +
+  `content_hash`) makes `Active + content_hash` unrepresentable on the wire so
+  every valid `Manifest` has a unique canonical byte encoding
+  (`decoded.encode()? == bytes`).
 - **Canonical `ChecksumAlgoId` numbering:** `0 = None (0 B)`, `1 = XxHash64 (8 B)`,
   `2 = Crc32 (4 B)`, `3 = Crc16 (2 B)`, `4..=127` reserved (rejected), and
   `128..=255 = Custom (0..=8 B)`.
 
-### 3.3 Strategy Verification, Per-Segment Evolution, and Recovery Boundary
+### 3.3 Strategy Verification, Rolling Write-Time Sealing, and Single-Pass Recovery
 
 - **Pre-open strategy verification (`HasFramingProfile`):** `DefaultFramer`,
   `ChecksumFramer<C>`, `DefaultDeframer`, `ChecksumDeframer<C>`, and all
   adapters (`BoundedFramer`, `ValidatingFramer`, `ValidatingDeframer`,
-  `ObserverFramer`, `ObserverDeframer`) implement `HasFramingProfile`.
+  `ObserverFramer`, `ObserverDeframer`, plus `&T`) implement `HasFramingProfile`.
   - `Manifest::verify_strategy(expected_app_id, &strategy, expected_schema_generation)`
     validates all structural invariants of the manifest, checks `app_id`,
     `default_framing`, and `default_schema_generation`, **and** verifies that
@@ -190,33 +220,61 @@ Trailer (4 bytes):
     `default_schema_generation` without requiring historical sealed segments to
     match the current defaults; multi-generation callers pair `verify_defaults`
     with per-segment `SegmentEntry::verify_strategy` or
-    `SegmentEntry::recover_segment_file`.
-- **Segment sealing and retirement:**
-  - `Manifest::seal_segment_file(dir, segment_id)` streams the segment file on
-    disk to compute its final `byte_len` and whole-file CRC-32/ISO-HDLC
-    `content_hash` (`compute_file_digest`) and transitions the entry from
-    `SegmentState::Active` to `SegmentState::Sealed { byte_len, content_hash }`.
-  - `Manifest::remove_segment(segment_id)` retires and returns a segment entry
-    from the manifest (for example, during storage-budget enforcement before
-    unlinking the retired segment file).
-- **Single-pass sealed segment verification vs. active torn-tail repair:**
-  `SegmentEntry::recover_segment_file(dir, deframer, expected_schema_generation)`
-  verifies the segment's framing profile and schema generation *before* opening
-  the segment file:
-  - **`SegmentState::Sealed { byte_len, content_hash }`:** Verifies
-    `metadata().len() == byte_len` up front, then streams the file once through
-    a 64 KiB buffered `Crc32Reader` into `recover`, verifying `actual_len == byte_len`,
-    `actual_hash == content_hash`, `RecoveryEnd::CleanEof`, and any recorded
-    `frame_count` in a single read pass without ever truncating a sealed segment.
-  - **`SegmentState::Active`:** Opens the segment read/write, runs `recover_file`,
-    and if `report.end == RecoveryEnd::TornTail`, truncates the file to
-    `report.last_good_offset` and calls `file.sync_all()` before returning.
-- **Crash-safe atomic persistence:** `Manifest::write_to_dir` and
-  `Manifest::update_in_dir` validate and encode in memory, write to sibling
-  `MANIFEST.tmp`, call `tmp_file.sync_all()`, close the handle, atomically
-  rename `MANIFEST.tmp` over `MANIFEST`, and call `sync_dir(dir)` (which issues
-  `File::open(dir)?.sync_all()` on Unix and is a documented best-effort no-op
-  after file-level `sync_all` + `rename` on non-Unix platforms).
+    `SegmentEntry::recover_segment_file_with`.
+- **Zero-reread segment sealing (`SegmentDigest`, `DigestWriter`, `Manifest::seal_segment`):**
+  - Wrapping an active segment writer in `DigestWriter<W>` (`BufWriter<DigestWriter<File>>`
+    or `DigestWriter<BufWriter<File>>`) accumulates `byte_len` and the rolling
+    CRC-32/ISO-HDLC `content_hash` inline as frames are written — including an
+    explicit `Write::write_vectored` override that hashes the exact accepted byte
+    count so single-`writev` framing never degrades, plus `Durable` forwarding.
+  - At rotation time, `Manifest::seal_segment(segment_id, byte_len, content_hash)`
+    transitions `SegmentState::Active` to `SegmentState::Sealed { byte_len, content_hash }`
+    in `O(1)` memory without re-reading the segment file from disk (`content_hash`
+    is `Some(digest.content_hash())` when whole-file digest verification is
+    desired, or `None` when per-frame checksums + exact `byte_len` suffice).
+    `compute_file_digest` and `compute_slice_digest` remain available for
+    offline/cold-file verification.
+- **Single-pass visitor recovery (`recover_with`, `recover_file_with`,
+  `SegmentEntry::recover_segment_file_with`):**
+  - `recover_with(&mut reader, deframer, &mut scratch, on_frame)` and
+    `recover_file_with(&mut file, deframer, &mut scratch, on_frame)` scan frames
+    into caller-owned `scratch` and invoke `on_frame(ReadFrame<'_>)` for each
+    valid frame in a single read pass. Any `Err` returned by `on_frame`
+    propagates intact and never authorizes torn-tail classification or file
+    truncation.
+  - `SegmentEntry::recover_segment_file_with(dir, deframer, expected_schema_generation, &mut scratch, on_frame)`
+    verifies framing and schema generation *before* opening the file:
+    - **`SegmentState::Sealed { byte_len, content_hash }`:** Enforces
+      `metadata().len() == byte_len`, `RecoveryEnd::CleanEof`,
+      `report.last_good_offset == byte_len`, and any recorded `frame_count`
+      without ever truncating a sealed segment; when `content_hash` is
+      `Some(hash)`, verifies the whole-file CRC-32/ISO-HDLC digest in the same
+      single read pass (bypassing `Crc32Reader` when `None`, while
+      `SegmentEntry::verify_sealed_file` becomes an `O(1)`
+      `metadata().len() == byte_len` check).
+    - **`SegmentState::Active`:** Opens the segment read/write, runs
+      `recover_file_with`, and only when `report.end == RecoveryEnd::TornTail`
+      truncates the file to `report.last_good_offset` and calls `file.sync_all()`.
+- **Crash-window commit-point contract and atomic persistence:**
+  - `Manifest::write_to_dir(dir)` validates and encodes in memory, writes to
+    sibling `MANIFEST.tmp`, calls `tmp_file.sync_all()` (`F_FULLFSYNC`/`fsync`
+    on Unix; `FlushFileBuffers` on Windows), closes the handle, atomically
+    renames `MANIFEST.tmp` over `MANIFEST` (POSIX `rename` on Unix;
+    `FileRenameInfoEx` with `POSIX_SEMANTICS` on Windows NTFS), and calls
+    `manifest::sync_dir(dir)` (`File::open(dir)?.sync_all()` on Unix; no-op in
+    pure safe `std` on Windows where directory-handle/write-through rename flush
+    requires Win32 FFI outside `#![forbid(unsafe_code)]`).
+  - `MANIFEST` is the sole atomic commit point for multi-file lifecycles:
+    (1) **Create/rotate:** materialize and `sync_all` the new segment file on
+    disk *before* `add_active_segment` + `write_to_dir`; (2) **Retire:**
+    `remove_segment` + `write_to_dir` *before* `std::fs::remove_file` +
+    `manifest::sync_dir`; (3) **Reopen reconciliation:** after
+    `Manifest::recover_dir` and strategy verification (`verify_strategy` or
+    `verify_defaults`, confirming `app_id` before unlinking anything), call
+    `Manifest::purge_untracked_files(dir, is_managed_file)` (backed by
+    case-insensitive `Manifest::contains_file`) to unlink orphan segment files
+    left by crashes in either window before opening new segments with
+    `create_new(true)`.
 
 ---
 

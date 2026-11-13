@@ -164,6 +164,7 @@ fn events_with_writer_parity() -> Vec<TelemetryEvent> {
     events
 }
 
+#[inline(always)]
 fn write_all_simple<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
     let mut buf = Vec::new();
     let mut writer = StreamWriter::new(Cursor::new(&mut buf), framer);
@@ -204,10 +205,20 @@ fn frame_all_accounted_bytes<F: Framer>(events: &[TelemetryEvent], framer: F) ->
     buf
 }
 
+#[inline(always)]
 fn frame_all_accounted<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
-    frame_all_accounted_bytes(events, framer).len()
+    let mut builder = FlatBufferBuilder::new();
+    let mut buf = Vec::new();
+    let mut writer = StreamWriter::new(Cursor::new(&mut buf), framer);
+    for event in events {
+        builder.reset();
+        black_box(event).serialize(&mut builder).unwrap();
+        writer.write_finished(&mut builder).unwrap();
+    }
+    buf.len()
 }
 
+#[inline(always)]
 fn frame_all_receipt<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
     let mut builder = FlatBufferBuilder::new();
     let mut buf = Vec::new();
@@ -224,6 +235,9 @@ fn frame_all_receipt<F: Framer>(events: &[TelemetryEvent], framer: F) -> usize {
     black_box((buf.len(), receipt_acc)).0
 }
 
+// Reader helpers intentionally omit `#[inline(always)]` so monomorphized
+// `process_all*` closure symbols remain scoped outside the `#[library_benchmark]`
+// entry-point names matched by Callgrind's `--toggle-collect` wildcard.
 fn read_len_all<D: Deframer>(data: &[u8], deframer: D) -> usize {
     let mut reader = StreamReader::new(Cursor::new(data), deframer);
     let mut total = 0;

@@ -266,11 +266,10 @@ fn bench_file_io_adapters(c: &mut Criterion) {
         b.iter(|| {
             let tmp = NamedTempFile::new().unwrap();
             let mut writer = BufWriter::new(tmp.reopen().unwrap());
-            let len = write_with_framer(&payload, &DefaultFramer).unwrap();
             let framed = build_framed_bytes(&payload, &DefaultFramer);
             writer.write_all(&framed).unwrap();
             writer.flush().unwrap();
-            black_box(len)
+            black_box(())
         })
     });
 

@@ -1,4 +1,9 @@
 //! A generic, composable writer for `flatstream`.
+//!
+//! Scope: `FlatBufferBuilder` lifecycle management, exact byte-counted
+//! [`FrameReceipt`] generation, fail-stop partial-write poisoning, and static
+//! policy/observer orchestration over any [`std::io::Write`] sink; wire header
+//! layout lives in [`framing`](crate::framing).
 
 use crate::durability::{Durable, NoSync, SyncMode, SyncPolicy, SyncPolicyBackend, Syncing};
 use crate::error::{Error, Result};
@@ -36,13 +41,20 @@ impl<'a> BuilderFactory<'a, DefaultAllocator> for DefaultBuilderFactory {
 }
 
 /// Statically dispatched writer memory-policy state.
-// The derives apply when the policy and builder factory are themselves
-// `Debug`/`Clone` (closure factories usually are not).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WriterMemoryPolicy<P, B> {
     policy: P,
     baseline_capacity: usize,
     make_builder: B,
+}
+
+impl<P: std::fmt::Debug, B> std::fmt::Debug for WriterMemoryPolicy<P, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterMemoryPolicy")
+            .field("policy", &self.policy)
+            .field("baseline_capacity", &self.baseline_capacity)
+            .finish()
+    }
 }
 
 impl<P: MemoryPolicy, B> WriterMemoryPolicy<P, B> {
@@ -391,12 +403,32 @@ pub struct StreamWriter<
     writer: CountingWriter<W>,
     framer: F,
     builder: FlatBufferBuilder<'a, A>,
-    memory: M,
-    sync: S,
+    memory_policy: M,
+    sync_policy: S,
     observer: O,
     /// A failed frame that accepted bytes destroys append alignment. Keep the
     /// writer fail-stop until the sink is consumed and recovered.
     poisoned: bool,
+}
+
+impl<'a, W, F, A, S, M, O> std::fmt::Debug for StreamWriter<'a, W, F, A, S, M, O>
+where
+    W: Write,
+    F: Framer + std::fmt::Debug,
+    A: flatbuffers::Allocator,
+    S: std::fmt::Debug,
+    M: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamWriter")
+            .field("bytes_written", &self.writer.count)
+            .field("position_overflowed", &self.writer.position_overflowed)
+            .field("poisoned", &self.poisoned)
+            .field("framer", &self.framer)
+            .field("sync_policy", &self.sync_policy)
+            .field("memory_policy", &self.memory_policy)
+            .finish()
+    }
 }
 
 /// A [`StreamWriter`] fixed to the default allocator and a `'static` builder
@@ -472,8 +504,8 @@ impl<'a, W: Write, F: Framer> StreamWriter<'a, W, F, DefaultAllocator, NoSync, N
             writer: CountingWriter::new(writer),
             framer,
             builder: FlatBufferBuilder::new(),
-            memory: NoMemoryPolicy,
-            sync: NoSync,
+            memory_policy: NoMemoryPolicy,
+            sync_policy: NoSync,
             observer: NoPostWriteObserver,
             poisoned: false,
         }
@@ -486,8 +518,8 @@ impl<'a, W: Write, F: Framer> StreamWriter<'a, W, F, DefaultAllocator, NoSync, N
             writer: CountingWriter::new(writer),
             framer,
             builder,
-            memory: NoMemoryPolicy,
-            sync: NoSync,
+            memory_policy: NoMemoryPolicy,
+            sync_policy: NoSync,
             observer: NoPostWriteObserver,
             poisoned: false,
         }
@@ -501,8 +533,8 @@ impl<'a, W: Write, F: Framer> StreamWriter<'a, W, F, DefaultAllocator, NoSync, N
             writer: CountingWriter::new(writer),
             framer,
             builder: FlatBufferBuilder::with_capacity(capacity),
-            memory: NoMemoryPolicy,
-            sync: NoSync,
+            memory_policy: NoMemoryPolicy,
+            sync_policy: NoSync,
             observer: NoPostWriteObserver,
             poisoned: false,
         }
@@ -525,8 +557,8 @@ impl<'a, W: Write, F: Framer, S, M, O> StreamWriter<'a, W, F, DefaultAllocator, 
             writer: self.writer,
             framer: self.framer,
             builder: self.builder,
-            memory: WriterMemoryPolicy::new(policy, DefaultBuilderFactory),
-            sync: self.sync,
+            memory_policy: WriterMemoryPolicy::new(policy, DefaultBuilderFactory),
+            sync_policy: self.sync_policy,
             observer: self.observer,
             poisoned: self.poisoned,
         }
@@ -563,8 +595,8 @@ where
             writer: CountingWriter::new(writer),
             framer,
             builder,
-            memory: NoMemoryPolicy,
-            sync: NoSync,
+            memory_policy: NoMemoryPolicy,
+            sync_policy: NoSync,
             observer: NoPostWriteObserver,
             poisoned: false,
         }
@@ -598,8 +630,8 @@ where
             writer: self.writer,
             framer: self.framer,
             builder: self.builder,
-            memory: WriterMemoryPolicy::new(policy, make_builder),
-            sync: self.sync,
+            memory_policy: WriterMemoryPolicy::new(policy, make_builder),
+            sync_policy: self.sync_policy,
             observer: self.observer,
             poisoned: self.poisoned,
         }
@@ -730,14 +762,14 @@ where
         let wire_len = self.writer.count - frame_start;
 
         // Static dispatch: `NoMemoryPolicy` compiles this call away.
-        self.memory
+        self.memory_policy
             .after_write(&mut self.builder, last_message_size);
 
         let receipt = FrameReceipt {
             frame_start,
             wire_len,
         };
-        if let Err(error) = self.sync.after_frame(self.writer.get_mut(), receipt) {
+        if let Err(error) = self.sync_policy.after_frame(self.writer.get_mut(), receipt) {
             let outcome = PostWriteOutcome::DurabilityFailed {
                 receipt,
                 error: &error,
@@ -793,6 +825,7 @@ where
     /// # Requirements
     /// The user must call `builder.finish()` within their `serialize()` implementation
     /// before calling this method. This method assumes the builder contains a finished root.
+    #[inline]
     pub fn write_finished<A2: flatbuffers::Allocator>(
         &mut self,
         builder: &mut FlatBufferBuilder<A2>,
@@ -841,7 +874,7 @@ where
             frame_start,
             wire_len,
         };
-        if let Err(error) = self.sync.after_frame(self.writer.get_mut(), receipt) {
+        if let Err(error) = self.sync_policy.after_frame(self.writer.get_mut(), receipt) {
             let outcome = PostWriteOutcome::DurabilityFailed {
                 receipt,
                 error: &error,
@@ -916,8 +949,8 @@ where
             writer: self.writer,
             framer: self.framer,
             builder: self.builder,
-            memory: self.memory,
-            sync: self.sync,
+            memory_policy: self.memory_policy,
+            sync_policy: self.sync_policy,
             observer,
             poisoned: self.poisoned,
         }
@@ -961,8 +994,8 @@ where
             writer: self.writer,
             framer: self.framer,
             builder: self.builder,
-            memory: self.memory,
-            sync: Syncing::new(policy),
+            memory_policy: self.memory_policy,
+            sync_policy: Syncing::new(policy),
             observer: self.observer,
             poisoned: self.poisoned,
         }
@@ -1007,7 +1040,7 @@ where
     /// Last successfully synchronized stream offset, or `None` before the
     /// first successful checkpoint.
     pub fn durable_watermark(&self) -> Option<u64> {
-        self.sync.durable_watermark
+        self.sync_policy.durable_watermark
     }
 
     /// Forces a content checkpoint and resets the installed policy window.
@@ -1025,7 +1058,7 @@ where
             return Err(Error::poisoned());
         }
         let attempted_watermark = self.bytes_written();
-        self.sync
+        self.sync_policy
             .checkpoint(self.writer.get_mut(), mode, attempted_watermark, None)
     }
 }
@@ -1253,14 +1286,37 @@ mod tests {
     fn start_offset_cannot_rebase_an_active_writer() {
         let mut writer = StreamWriter::new(Vec::new(), DefaultFramer);
         writer.write(&"already written").unwrap();
-        let error = match writer.with_start_offset(1_000) {
-            Ok(_) => panic!("rebasing after accepted bytes must fail"),
-            Err(error) => error,
-        };
+        let error = writer
+            .with_start_offset(1_000)
+            .expect_err("rebasing after accepted bytes must fail");
         assert!(matches!(
             error.kind(),
             crate::error::ErrorKind::InvalidFrame { .. }
         ));
+    }
+
+    #[test]
+    fn debug_is_scalar_without_requiring_sink_or_observer_debug() {
+        struct OpaqueSink(Vec<u8>);
+        impl Write for OpaqueSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = StreamWriter::new(OpaqueSink(Vec::new()), DefaultFramer)
+            .with_memory_policy_and_factory(NoOpPolicy, FlatBufferBuilder::with_capacity)
+            .with_post_write_observer(|_: PostWriteEvent<'_>| {});
+        writer.write(&"SECRET_PAYLOAD_NEVER_DUMPED").unwrap();
+        let rendered = format!("{writer:?}");
+        assert!(rendered.contains("StreamWriter"));
+        assert!(rendered.contains("bytes_written"));
+        assert!(!rendered.contains("SECRET_PAYLOAD_NEVER_DUMPED"));
+        assert!(rendered.len() < 256);
     }
 
     #[cfg(feature = "xxhash")]

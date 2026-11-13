@@ -1,16 +1,10 @@
+#[path = "harness/common.rs"]
+mod common;
+
+use common::StrRoot;
 use flatbuffers::FlatBufferBuilder;
 use flatstream::*;
 use std::io::Cursor;
-
-struct StrRoot;
-
-impl<'a> StreamDeserialize<'a> for StrRoot {
-    type Root = &'a str;
-
-    fn from_payload(payload: &'a [u8]) -> Result<Self::Root> {
-        flatbuffers::root::<&'a str>(payload).map_err(Error::from)
-    }
-}
 
 fn build_string_messages(count: usize) -> Vec<u8> {
     let mut buf = Vec::new();

@@ -50,10 +50,10 @@ impl StreamSerialize for TelemetryEvent {
         builder: &mut FlatBufferBuilder<A>,
     ) -> flatstream::Result<()> {
         // This simulates a more realistic serialization process by creating a binary vector.
-        let mut data = Vec::with_capacity(24); // 8 bytes for each field (u64, u64, f64)
-        data.extend_from_slice(&self.device_id.to_le_bytes());
-        data.extend_from_slice(&self.timestamp.to_le_bytes());
-        data.extend_from_slice(&self.value.to_le_bytes());
+        let mut data = [0u8; 24]; // 8 bytes for each field (u64, u64, f64)
+        data[..8].copy_from_slice(&self.device_id.to_le_bytes());
+        data[8..16].copy_from_slice(&self.timestamp.to_le_bytes());
+        data[16..].copy_from_slice(&self.value.to_le_bytes());
 
         let data_vec = builder.create_vector(&data);
         builder.finish(data_vec, None);

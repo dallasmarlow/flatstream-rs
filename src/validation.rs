@@ -3,6 +3,9 @@
 //! This module defines the `Validator` trait and core implementations that can be
 //! composed with any `Framer`/`Deframer` via adapters. It mirrors the checksum
 //! strategy pattern to preserve orthogonality and zero-cost opt-out.
+//!
+//! Scope: stateless inspection of already-deframed payload slices (`&[u8]`);
+//! wire-header length bounds and checksums live in [`framing`](crate::framing).
 
 use crate::error::{Error, Result};
 use std::fmt;
@@ -58,13 +61,23 @@ pub struct TableRootValidator {
 }
 
 impl TableRootValidator {
-    /// Creates a new `TableRootValidator` matching `flatbuffers::VerifierOptions::default()`
-    /// (`max_depth = 64` nested tables, `max_tables = 1_000_000` visited tables per buffer).
+    /// Default nested-table recursion ceiling (`64`), matching
+    /// `flatbuffers::VerifierOptions::default()` to bound stack and verifier work
+    /// on deeply nested or adversarial tables.
+    pub const DEFAULT_MAX_DEPTH: usize = 64;
+
+    /// Default per-buffer visited-table ceiling (`1_000_000`), matching
+    /// `flatbuffers::VerifierOptions::default()` to prevent DAG-sharing
+    /// amplification attacks while permitting large legitimate payloads.
+    pub const DEFAULT_MAX_TABLES: usize = 1_000_000;
+
+    /// Creates a new `TableRootValidator` with [`DEFAULT_MAX_DEPTH`](Self::DEFAULT_MAX_DEPTH)
+    /// and [`DEFAULT_MAX_TABLES`](Self::DEFAULT_MAX_TABLES).
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            max_depth: 64,
-            max_tables: 1_000_000,
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_tables: Self::DEFAULT_MAX_TABLES,
         }
     }
 

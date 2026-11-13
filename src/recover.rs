@@ -30,12 +30,15 @@
 //! expected failure mode is a crash during the final write**. It is not a
 //! general repair tool for arbitrarily damaged files, and it must not be
 //! pointed at sealed segments or container files (for manifest-managed segment
-//! sets, [`crate::manifest::SegmentEntry::recover_segment_file`] enforces that
+//! sets, [`crate::manifest::SegmentEntry::recover_segment_file`] and
+//! [`crate::manifest::SegmentEntry::recover_segment_file_with`] enforce that
 //! boundary automatically, verifying [`crate::manifest::SegmentState::Sealed`]
-//! segments in a single CRC-32 + framing read pass without ever truncating).
+//! segments in a single streaming read pass without ever truncating).
 
-use crate::error::{ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::framing::Deframer;
+use crate::reader::ReadFrame;
+use crate::writer::FrameReceipt;
 use std::io::{Read, Seek, SeekFrom};
 
 /// How a recovery scan ended.
@@ -49,14 +52,16 @@ pub enum RecoveryEnd {
     TornTail,
 }
 
-/// Outcome of scanning a stream with [`recover`] or [`recover_file`].
+/// Outcome of scanning a stream with [`recover`], [`recover_with`],
+/// [`recover_file`], or [`recover_file_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Number of intact frames before the scan stopped.
     pub frames: u64,
-    /// Byte offset one past the last intact frame. For [`recover_file`] this
-    /// is an absolute file offset; for [`recover`] it is relative to the
-    /// reader's position when the scan began. Zero when no frame is intact.
+    /// Byte offset one past the last intact frame. For [`recover_file`] and
+    /// [`recover_file_with`] this is an absolute file offset; for [`recover`]
+    /// and [`recover_with`] it is relative to the reader's position when the
+    /// scan began. Zero when no frame is intact.
     pub last_good_offset: u64,
     /// How the scan ended.
     pub end: RecoveryEnd,
@@ -82,15 +87,106 @@ struct CountingReader<R> {
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.count += n as u64;
+        if n > buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "inner read reported more bytes than buffer length",
+            ));
+        }
+        self.count = self.count.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream position exceeds u64",
+            )
+        })?;
         Ok(n)
+    }
+}
+
+/// Single-pass visitor variant of [`recover`]: scans from `reader`'s current
+/// position using caller-owned `scratch`, invoking `on_frame` for each intact
+/// frame with its borrowed payload and stream-relative [`FrameReceipt`].
+///
+/// `scratch` is reused as a high-water-mark buffer across frames and across
+/// multiple `recover_with` calls without clearing or reallocating once warmed.
+///
+/// Error contract:
+/// - Only [`ErrorKind::UnexpectedEof`] returned by `deframer` (or `Ok(None)`
+///   after `deframer` already consumed `> 0` bytes of an incomplete frame)
+///   produces `Ok(RecoveryReport { end: RecoveryEnd::TornTail, .. })`.
+/// - Any `Err` returned by `on_frame` propagates immediately and intact (even
+///   if its kind is `UnexpectedEof`) and **never** authorizes truncation.
+pub fn recover_with<R, D, F>(
+    reader: R,
+    deframer: D,
+    scratch: &mut Vec<u8>,
+    mut on_frame: F,
+) -> Result<RecoveryReport>
+where
+    R: Read,
+    D: Deframer,
+    F: FnMut(ReadFrame<'_>) -> Result<()>,
+{
+    let mut reader = CountingReader {
+        inner: reader,
+        count: 0,
+    };
+    let mut report = RecoveryReport {
+        frames: 0,
+        last_good_offset: 0,
+        end: RecoveryEnd::TornTail,
+    };
+    loop {
+        let frame_start = reader.count;
+        let payload_len = match deframer.read_and_deframe(&mut reader, scratch) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                if reader.count > frame_start {
+                    report.last_good_offset = frame_start;
+                    report.end = RecoveryEnd::TornTail;
+                } else {
+                    report.end = RecoveryEnd::CleanEof;
+                }
+                return Ok(report);
+            }
+            Err(e) => {
+                return match e.kind() {
+                    // The crash-mid-append signature — and only it.
+                    ErrorKind::UnexpectedEof => {
+                        report.end = RecoveryEnd::TornTail;
+                        Ok(report)
+                    }
+                    // Corruption, misconfiguration, and device faults all
+                    // surface intact: none of them authorize truncation.
+                    _ => Err(e),
+                };
+            }
+        };
+
+        if payload_len > scratch.len() {
+            return Err(Error::invalid_frame(
+                "deframer returned a payload length beyond its scratch buffer",
+            ));
+        }
+        let wire_len = reader.count - frame_start;
+        let receipt = FrameReceipt {
+            frame_start,
+            wire_len,
+        };
+        on_frame(ReadFrame {
+            payload: &scratch[..payload_len],
+            receipt,
+        })?;
+        report.frames += 1;
+        report.last_good_offset = reader.count;
     }
 }
 
 /// Scans a stream from the reader's **current position** and reports the
 /// intact prefix. Offsets in the report are relative to that starting
 /// position; for scanning a file from its beginning with absolute offsets,
-/// use [`recover_file`].
+/// use [`recover_file`] (or [`recover_with`] / [`recover_file_with`] to inspect
+/// frames and rebuild indexes in the same single pass).
 ///
 /// The contract, exactly:
 ///
@@ -114,40 +210,32 @@ impl<R: Read> Read for CountingReader<R> {
 /// deframers and their adapters satisfy this; a custom `Deframer` that
 /// buffers or reads speculatively would misreport `last_good_offset`.
 pub fn recover<R: Read, D: Deframer>(reader: R, deframer: D) -> Result<RecoveryReport> {
-    let mut reader = CountingReader {
-        inner: reader,
-        count: 0,
-    };
-    let mut buffer = Vec::new();
-    let mut report = RecoveryReport {
-        frames: 0,
-        last_good_offset: 0,
-        end: RecoveryEnd::TornTail,
-    };
-    loop {
-        match deframer.read_and_deframe(&mut reader, &mut buffer) {
-            Ok(Some(_)) => {
-                report.frames += 1;
-                report.last_good_offset = reader.count;
-            }
-            Ok(None) => {
-                report.end = RecoveryEnd::CleanEof;
-                return Ok(report);
-            }
-            Err(e) => {
-                return match e.kind() {
-                    // The crash-mid-append signature — and only it.
-                    ErrorKind::UnexpectedEof => {
-                        report.end = RecoveryEnd::TornTail;
-                        Ok(report)
-                    }
-                    // Corruption, misconfiguration, and device faults all
-                    // surface intact: none of them authorize truncation.
-                    _ => Err(e),
-                };
-            }
-        }
-    }
+    let mut scratch = Vec::new();
+    recover_with(reader, deframer, &mut scratch, |_| Ok(()))
+}
+
+/// Single-pass visitor variant of [`recover_file`]: seeks to offset 0, scans
+/// with caller-owned `scratch` and `on_frame` (yielding absolute file offsets
+/// in each [`FrameReceipt`]), and leaves `reader` positioned at
+/// `report.last_good_offset` on `Ok`.
+///
+/// Any `Err` returned by `on_frame` propagates intact without seeking to a
+/// truncation point and never authorizes truncation.
+pub fn recover_file_with<R, D, F>(
+    reader: &mut R,
+    deframer: D,
+    scratch: &mut Vec<u8>,
+    on_frame: F,
+) -> Result<RecoveryReport>
+where
+    R: Read + Seek,
+    D: Deframer,
+    F: FnMut(ReadFrame<'_>) -> Result<()>,
+{
+    reader.seek(SeekFrom::Start(0))?;
+    let report = recover_with(&mut *reader, deframer, scratch, on_frame)?;
+    reader.seek(SeekFrom::Start(report.last_good_offset))?;
+    Ok(report)
 }
 
 /// Scans a seekable stream (typically a journal file) from its **beginning**
@@ -195,17 +283,15 @@ pub fn recover_file<R: Read + Seek, D: Deframer>(
     reader: &mut R,
     deframer: D,
 ) -> Result<RecoveryReport> {
-    reader.seek(SeekFrom::Start(0))?;
-    let report = recover(&mut *reader, deframer)?;
-    reader.seek(SeekFrom::Start(report.last_good_offset))?;
-    Ok(report)
+    let mut scratch = Vec::new();
+    recover_file_with(reader, deframer, &mut scratch, |_| Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::framing::{DefaultFramer, Framer};
+    use crate::framing::{DefaultDeframer, DefaultFramer, Framer};
     use std::io::{Cursor, IoSliceMut};
 
     /// A `[4-byte length | payload]` deframer whose payload read is driven
@@ -267,5 +353,165 @@ mod tests {
             "vectored reads must be counted exactly through recover's CountingReader"
         );
         assert_eq!(report.end, RecoveryEnd::TornTail);
+    }
+
+    #[test]
+    fn recover_with_yields_exact_receipts_reuses_scratch_and_propagates_visitor_err() {
+        let mut journal = Vec::new();
+        DefaultFramer
+            .frame_and_write(&mut journal, b"alpha")
+            .unwrap();
+        let f0_end = journal.len() as u64;
+        DefaultFramer
+            .frame_and_write(&mut journal, b"bravo-charlie")
+            .unwrap();
+        let f1_end = journal.len() as u64;
+        journal.extend_from_slice(&[9, 0, 0, 0, b'!']); // torn tail
+
+        let mut scratch = Vec::with_capacity(64);
+        let initial_ptr = scratch.as_ptr();
+        let mut seen = Vec::new();
+        let mut cursor = Cursor::new(&journal);
+        cursor.seek(SeekFrom::End(0)).unwrap();
+
+        let report =
+            recover_file_with(&mut cursor, DefaultDeframer::new(), &mut scratch, |frame| {
+                seen.push((frame.payload.to_vec(), frame.receipt));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.frames, 2);
+        assert_eq!(report.last_good_offset, f1_end);
+        assert_eq!(report.end, RecoveryEnd::TornTail);
+        assert_eq!(cursor.position(), f1_end);
+        assert_eq!(scratch.as_ptr(), initial_ptr, "scratch must not reallocate");
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    b"alpha".to_vec(),
+                    FrameReceipt {
+                        frame_start: 0,
+                        wire_len: f0_end,
+                    }
+                ),
+                (
+                    b"bravo-charlie".to_vec(),
+                    FrameReceipt {
+                        frame_start: f0_end,
+                        wire_len: f1_end - f0_end,
+                    }
+                ),
+            ]
+        );
+
+        // Even an `UnexpectedEof` constructed by the visitor must propagate as
+        // `Err` and NEVER be misclassified as `Ok(RecoveryReport { end: TornTail })`.
+        let err = recover_with(
+            Cursor::new(&journal),
+            DefaultDeframer::new(),
+            &mut scratch,
+            |_| Err(Error::unexpected_eof()),
+        )
+        .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn recover_with_guards_custom_deframer_and_counter_edge_cases() {
+        // 1. Custom deframer returning `Ok(None)` after consuming > 0 bytes is
+        //    classified as `TornTail` at `frame_start` (not `CleanEof`, not `Err`).
+        struct PartialNoneDeframer;
+        impl Deframer for PartialNoneDeframer {
+            fn read_and_deframe<R: Read>(
+                &self,
+                reader: &mut R,
+                buffer: &mut Vec<u8>,
+            ) -> Result<Option<usize>> {
+                let mut header = [0u8; 4];
+                match reader.read(&mut header)? {
+                    0 => Ok(None),
+                    1..=3 => Ok(None), // consumed partial bytes then returned Ok(None)
+                    4 => {
+                        let len = u32::from_le_bytes(header) as usize;
+                        buffer.resize(len, 0);
+                        reader
+                            .read_exact(&mut buffer[..len])
+                            .map_err(|e| match e.kind() {
+                                std::io::ErrorKind::UnexpectedEof => Error::unexpected_eof(),
+                                _ => Error::from(e),
+                            })?;
+                        Ok(Some(len))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            fn read_after_length<R: Read>(
+                &self,
+                _reader: &mut R,
+                _buffer: &mut Vec<u8>,
+                _payload_len: usize,
+            ) -> Result<Option<usize>> {
+                unreachable!()
+            }
+        }
+
+        let mut wire = Vec::new();
+        DefaultFramer.frame_and_write(&mut wire, b"ok").unwrap();
+        let intact = wire.len() as u64;
+        wire.extend_from_slice(&[0x05, 0x00]); // 2-byte torn header
+
+        let mut scratch = Vec::new();
+        let report = recover_with(
+            Cursor::new(&wire),
+            PartialNoneDeframer,
+            &mut scratch,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.last_good_offset, intact);
+        assert_eq!(report.end, RecoveryEnd::TornTail);
+
+        // 2. Buggy custom deframer claiming `payload_len > scratch.len()` fails
+        //    loudly with `InvalidFrame` instead of panicking on slice bounds.
+        struct OverreportingDeframer;
+        impl Deframer for OverreportingDeframer {
+            fn read_after_length<R: Read>(
+                &self,
+                _reader: &mut R,
+                buffer: &mut Vec<u8>,
+                _payload_len: usize,
+            ) -> Result<Option<usize>> {
+                buffer.clear();
+                Ok(Some(8))
+            }
+        }
+        let err = recover_with(
+            Cursor::new(&wire),
+            OverreportingDeframer,
+            &mut scratch,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
+
+        // 3. `CountingReader` u64 overflow surfaces `ErrorKind::Io(InvalidData)`
+        //    rather than wrapping `last_good_offset`.
+        struct DummyZeroReader;
+        impl Read for DummyZeroReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        let mut counting = CountingReader {
+            inner: DummyZeroReader,
+            count: u64::MAX - 2,
+        };
+        let mut tmp = [0u8; 4];
+        let ovf_err = counting.read(&mut tmp).unwrap_err();
+        assert_eq!(ovf_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

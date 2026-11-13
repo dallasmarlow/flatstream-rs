@@ -64,6 +64,9 @@ fn nonstandard_checksum_width_is_byte_exact() {
         fn calculate(&self, payload: &[u8]) -> u64 {
             payload.iter().map(|&b| b as u64).sum::<u64>() | 0xFF00_0000_0000_0000
         }
+        fn algo_id(&self) -> ChecksumAlgoId {
+            ChecksumAlgoId::Custom(0xE3)
+        }
     }
 
     let payload = b"nonstandard width";
