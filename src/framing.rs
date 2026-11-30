@@ -1,9 +1,18 @@
-//! Defines the framing and deframing strategies for the byte stream.
+//! Framing ([`Framer`]) and deframing ([`Deframer`] over [`std::io::Read`],
+//! [`SliceDeframer`] over borrowed `&[u8]` slices) strategies and composable
+//! bounds, validation, and observer adapters.
+//!
+//! Scope: single-frame wire encoding and decoding (`[4B LE len | C::SIZE checksum | payload]`).
+//! Stream position accounting, builder reuse, durability checkpoints, and torn-tail
+//! recovery live in [`writer`](crate::writer), [`reader`](crate::reader), and
+//! [`recover`](mod@crate::recover).
 
-use crate::checksum::Checksum;
+use crate::checksum::{Checksum, ChecksumAlgoId};
 use crate::error::{Error, Result};
+use crate::manifest::{FramingProfile, HasFramingProfile, FRAMING_GENERATION_V2};
 use crate::validation::Validator;
 use std::io::{IoSlice, Read, Write};
+use std::ops::Range;
 
 /// Default maximum accepted payload length for the core deframers: the
 /// FlatBuffers maximum buffer size (2 GiB), so every valid FlatBuffer reads
@@ -123,7 +132,15 @@ fn write_remainder<W: Write>(
 /// accepted: `StreamWriter` treats any error after accepted bytes as a partial
 /// frame, poisons the writer, and requires recovery before further appends.
 pub trait Framer {
+    /// Frames `payload` and writes the complete frame to `writer`.
     fn frame_and_write<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()>;
+}
+
+impl<F: Framer + ?Sized> Framer for &F {
+    #[inline]
+    fn frame_and_write<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()> {
+        (**self).frame_and_write(writer, payload)
+    }
 }
 
 /// The default framing strategy: `[4-byte length | payload]`
@@ -168,7 +185,9 @@ pub struct ChecksumFramer<C: Checksum> {
 }
 
 impl<C: Checksum> ChecksumFramer<C> {
-    pub fn new(checksum_alg: C) -> Self {
+    /// Creates a `ChecksumFramer` using `checksum_alg`.
+    #[must_use]
+    pub const fn new(checksum_alg: C) -> Self {
         const {
             assert!(
                 C::SIZE <= 8,
@@ -208,6 +227,8 @@ impl<C: Checksum> Framer for ChecksumFramer<C> {
         // register stores (no memcpy call). Payload bytes are never copied;
         // the zero-copy guarantee concerns the payload, not the 4–12 header
         // bytes.
+        // Invariant: `header` is 12 bytes (`4 + 8`), relying on `C::SIZE <= 8`
+        // enforced at compile time in `ChecksumFramer::new` (no `Default` impl).
         let mut header = [0u8; 12];
         header[..4].copy_from_slice(&payload_len.to_le_bytes());
         let checksum_field: &mut [u8; 8] = (&mut header[4..12]).try_into().unwrap();
@@ -267,6 +288,12 @@ fn check_frame_len(payload_len: usize, max: usize) -> Result<()> {
 /// Reads `payload_len` bytes into the front of `buffer`, growing (and
 /// zero-initializing) it only when the high-water mark rises. A partial
 /// payload is `ErrorKind::UnexpectedEof`; other I/O errors propagate intact.
+///
+/// Cross-module invariant: `buffer.len()` tracks the initialized high-water
+/// mark across calls (`StreamReader::with_capacity` leaves `len == 0`, and
+/// `ReaderMemoryPolicy::before_read` calls `buffer.clear()` before shrinking),
+/// so `resize` zeroes only newly grown tail bytes and callers must always slice
+/// `&buffer[..payload_len]`.
 #[inline(always)]
 fn read_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>, payload_len: usize) -> Result<()> {
     if payload_len > buffer.len() {
@@ -278,6 +305,45 @@ fn read_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>, payload_len: usiz
             std::io::ErrorKind::UnexpectedEof => Error::unexpected_eof(),
             _ => e.into(),
         })
+}
+
+/// Slice-path twin of [`read_header`]: returns `Ok(None)` on clean EOF at a
+/// frame boundary (`*pos == src.len()`), and advances `*pos` to `src.len()`
+/// with `ErrorKind::UnexpectedEof` if a partial header (`1..header_len` bytes)
+/// is present.
+#[inline(always)]
+fn read_slice_header<'a>(
+    src: &'a [u8],
+    pos: &mut usize,
+    header_len: usize,
+) -> Result<Option<&'a [u8]>> {
+    let remaining = src.get(*pos..).ok_or_else(Error::unexpected_eof)?;
+    if remaining.is_empty() {
+        return Ok(None);
+    }
+    if remaining.len() < header_len {
+        *pos = src.len();
+        return Err(Error::unexpected_eof());
+    }
+    *pos += header_len;
+    Ok(Some(&remaining[..header_len]))
+}
+
+/// Slice-path twin of [`read_payload`]: returns the payload subslice range
+/// `start..end` within `src` and advances `*pos` to `end`, or advances `*pos`
+/// to `src.len()` with `ErrorKind::UnexpectedEof` if fewer than `payload_len`
+/// bytes remain.
+#[inline(always)]
+fn read_slice_payload(src: &[u8], pos: &mut usize, payload_len: usize) -> Result<Range<usize>> {
+    let start = *pos;
+    let remaining = src.get(start..).ok_or_else(Error::unexpected_eof)?;
+    if remaining.len() < payload_len {
+        *pos = src.len();
+        return Err(Error::unexpected_eof());
+    }
+    let end = start + payload_len;
+    *pos = end;
+    Ok(start..end)
 }
 
 /// A trait that defines how a message is deframed and read from a stream.
@@ -327,6 +393,27 @@ pub trait Deframer {
     ) -> Result<Option<usize>>;
 }
 
+impl<D: Deframer + ?Sized> Deframer for &D {
+    #[inline]
+    fn read_and_deframe<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        (**self).read_and_deframe(reader, buffer)
+    }
+
+    #[inline]
+    fn read_after_length<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+        payload_len: usize,
+    ) -> Result<Option<usize>> {
+        (**self).read_after_length(reader, buffer, payload_len)
+    }
+}
+
 /// Marker for deframers whose failed reads may be retried from the same source
 /// offset with the same instance.
 ///
@@ -336,6 +423,49 @@ pub trait Deframer {
 /// deframers opt in only when rewinding the source is sufficient to restore the
 /// decode state after that partial-frame failure.
 pub trait RetrySafeDeframer: Deframer {}
+
+impl<D: RetrySafeDeframer + ?Sized> RetrySafeDeframer for &D {}
+
+/// A trait that defines how a message is deframed directly from a borrowed byte
+/// slice (`&[u8]`) without copying payload bytes into an intermediate buffer.
+///
+/// Purpose: Parse a framed byte slice into payload ranges (`Range<usize>`)
+/// within `src`, sharing the exact bound, checksum, validation, observer,
+/// clean-EOF, and torn-frame semantics of [`Deframer`] on the [`Read`] path.
+///
+/// **Copy-free scope**: Slice deframing avoids the per-frame payload copy only
+/// when the complete wire stream already resides in borrowed memory (for
+/// example, a memory-mapped region or an already-resident buffer). Loading a
+/// file with `std::fs::read` and then slice-reading it is *not* end-to-end
+/// copy-free because `fs::read` already copied the file into heap memory.
+///
+/// **Adapter composition**: Dual-path deframers (`DefaultDeframer`,
+/// `ChecksumDeframer`) gain `.with_validator(..)` and `.observed(..)` via
+/// [`DeframerExt`]. Custom types that implement *only* `SliceDeframer` (without
+/// [`Deframer`]) wrap directly via [`ValidatingDeframer::new`] and
+/// [`ObserverDeframer::new`] (`DeframerExt` stays bounded on `Deframer + Sized`
+/// so dual-path types never face trait-method ambiguity).
+///
+/// Implementations must consume at most one frame per call, must not read ahead
+/// into the next frame, and may return `Ok(None)` only when `*pos == src.len()`
+/// (zero bytes consumed at a clean frame boundary).
+pub trait SliceDeframer {
+    /// Parses one frame starting at `*pos` in `src`, advances `*pos` by the
+    /// bytes consumed, and returns the payload byte range `start..end` within
+    /// `src`.
+    ///
+    /// Returns `Ok(None)` on clean EOF at a frame boundary (`*pos == src.len()`);
+    /// EOF anywhere inside a frame advances `*pos` to `src.len()` and returns
+    /// `ErrorKind::UnexpectedEof`.
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>>;
+}
+
+impl<D: SliceDeframer + ?Sized> SliceDeframer for &D {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        (**self).deframe_slice(src, pos)
+    }
+}
 
 /// The default deframing strategy for `[4-byte length | payload]` streams.
 ///
@@ -352,7 +482,9 @@ pub struct DefaultDeframer {
 }
 
 impl DefaultDeframer {
-    pub fn new() -> Self {
+    /// Creates a `DefaultDeframer` with [`DEFAULT_MAX_FRAME_LEN`] (2 GiB) as the maximum payload length.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             max_frame_len: DEFAULT_MAX_FRAME_LEN,
         }
@@ -375,6 +507,13 @@ impl DefaultDeframer {
         self.max_frame_len = max;
         self
     }
+
+    #[inline(always)]
+    fn parse_header(&self, header: &[u8]) -> Result<usize> {
+        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        Ok(payload_len)
+    }
 }
 
 impl Default for DefaultDeframer {
@@ -385,6 +524,21 @@ impl Default for DefaultDeframer {
 
 impl Deframer for DefaultDeframer {
     #[inline]
+    fn read_and_deframe<R: Read>(
+        &self,
+        reader: &mut R,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let mut header = [0u8; 4];
+        let Some(()) = read_header(reader, &mut header)? else {
+            return Ok(None);
+        };
+        let payload_len = self.parse_header(&header)?;
+        read_payload(reader, buffer, payload_len)?;
+        Ok(Some(payload_len))
+    }
+
+    #[inline]
     fn read_after_length<R: Read>(
         &self,
         reader: &mut R,
@@ -394,6 +548,18 @@ impl Deframer for DefaultDeframer {
         check_frame_len(payload_len, self.max_frame_len)?;
         read_payload(reader, buffer, payload_len)?;
         Ok(Some(payload_len))
+    }
+}
+
+impl SliceDeframer for DefaultDeframer {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        let Some(header) = read_slice_header(src, pos, 4)? else {
+            return Ok(None);
+        };
+        let payload_len = self.parse_header(header)?;
+        let range = read_slice_payload(src, pos, payload_len)?;
+        Ok(Some(range))
     }
 }
 
@@ -414,7 +580,9 @@ pub struct ChecksumDeframer<C: Checksum> {
 }
 
 impl<C: Checksum> ChecksumDeframer<C> {
-    pub fn new(checksum_alg: C) -> Self {
+    /// Creates a `ChecksumDeframer` using `checksum_alg` and [`DEFAULT_MAX_FRAME_LEN`] (2 GiB).
+    #[must_use]
+    pub const fn new(checksum_alg: C) -> Self {
         const {
             assert!(
                 C::SIZE <= 8,
@@ -433,6 +601,14 @@ impl<C: Checksum> ChecksumDeframer<C> {
         self.max_frame_len = max;
         self
     }
+
+    #[inline(always)]
+    fn parse_header(&self, header: &[u8]) -> Result<(usize, u64)> {
+        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        check_frame_len(payload_len, self.max_frame_len)?;
+        let expected = self.checksum_alg.read_bytes(&header[4..4 + C::SIZE]);
+        Ok((payload_len, expected))
+    }
 }
 
 impl<C: Checksum> Deframer for ChecksumDeframer<C> {
@@ -447,14 +623,13 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
         // from a torn header — a plain `read_exact` over the merged header
         // could not tell those apart (spec §6). `C::SIZE` keeps the header
         // length statically known, so the reads compile to plain loads.
+        // Invariant: `header` is 12 bytes (`4 + 8`), relying on `C::SIZE <= 8`
+        // enforced at compile time in `ChecksumDeframer::new` (no `Default` impl).
         let mut header = [0u8; 12];
-        match read_header(reader, &mut header[..4 + C::SIZE])? {
-            Some(()) => {}
-            None => return Ok(None),
-        }
-        let payload_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        check_frame_len(payload_len, self.max_frame_len)?;
-        let expected = self.checksum_alg.read_bytes(&header[4..4 + C::SIZE]);
+        let Some(()) = read_header(reader, &mut header[..4 + C::SIZE])? else {
+            return Ok(None);
+        };
+        let (payload_len, expected) = self.parse_header(&header[..4 + C::SIZE])?;
 
         read_payload(reader, buffer, payload_len)?;
         self.checksum_alg.verify(expected, &buffer[..payload_len])?;
@@ -487,6 +662,20 @@ impl<C: Checksum> Deframer for ChecksumDeframer<C> {
     }
 }
 
+impl<C: Checksum> SliceDeframer for ChecksumDeframer<C> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        let Some(header) = read_slice_header(src, pos, 4 + C::SIZE)? else {
+            return Ok(None);
+        };
+        let (payload_len, expected) = self.parse_header(header)?;
+
+        let range = read_slice_payload(src, pos, payload_len)?;
+        self.checksum_alg.verify(expected, &src[range.clone()])?;
+        Ok(Some(range))
+    }
+}
+
 impl<C: Checksum> RetrySafeDeframer for ChecksumDeframer<C> {}
 
 /// A composable adapter that enforces a maximum payload length for any framer.
@@ -499,7 +688,9 @@ pub struct BoundedFramer<F: Framer> {
 }
 
 impl<F: Framer> BoundedFramer<F> {
-    pub fn new(inner: F, max_len: usize) -> Self {
+    /// Wraps `inner` to reject payloads larger than `max_len` bytes before writing.
+    #[must_use]
+    pub const fn new(inner: F, max_len: usize) -> Self {
         Self { inner, max_len }
     }
 }
@@ -528,8 +719,10 @@ pub struct ValidatingFramer<F: Framer, V: Validator> {
 }
 
 impl<F: Framer, V: Validator> ValidatingFramer<F, V> {
+    /// Wraps `inner` so `validator` inspects each payload before framing.
     #[inline]
-    pub fn new(inner: F, validator: V) -> Self {
+    #[must_use]
+    pub const fn new(inner: F, validator: V) -> Self {
         Self { inner, validator }
     }
 }
@@ -543,16 +736,18 @@ impl<F: Framer, V: Validator> Framer for ValidatingFramer<F, V> {
     }
 }
 
-/// A composable adapter that adds validation to any `Deframer`.
+/// A composable adapter that adds validation to any `Deframer` or [`SliceDeframer`].
 #[derive(Debug, Clone, Copy)]
-pub struct ValidatingDeframer<D: Deframer, V: Validator> {
+pub struct ValidatingDeframer<D, V: Validator> {
     inner: D,
     validator: V,
 }
 
-impl<D: Deframer, V: Validator> ValidatingDeframer<D, V> {
+impl<D, V: Validator> ValidatingDeframer<D, V> {
+    /// Wraps `inner` so `validator` inspects each deframed payload before returning it.
     #[inline]
-    pub fn new(inner: D, validator: V) -> Self {
+    #[must_use]
+    pub const fn new(inner: D, validator: V) -> Self {
         Self { inner, validator }
     }
 }
@@ -566,7 +761,10 @@ impl<D: Deframer, V: Validator> Deframer for ValidatingDeframer<D, V> {
     ) -> Result<Option<usize>> {
         match self.inner.read_and_deframe(reader, buffer)? {
             Some(n) => {
-                self.validator.validate(&buffer[..n])?;
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                self.validator.validate(payload)?;
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -582,8 +780,29 @@ impl<D: Deframer, V: Validator> Deframer for ValidatingDeframer<D, V> {
     ) -> Result<Option<usize>> {
         match self.inner.read_after_length(reader, buffer, payload_len)? {
             Some(n) => {
-                self.validator.validate(&buffer[..n])?;
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                self.validator.validate(payload)?;
                 Ok(Some(n))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl<D: SliceDeframer, V: Validator> SliceDeframer for ValidatingDeframer<D, V> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        match self.inner.deframe_slice(src, pos)? {
+            Some(range) => {
+                let payload = src.get(range.clone()).ok_or_else(|| {
+                    Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    )
+                })?;
+                self.validator.validate(payload)?;
+                Ok(Some(range))
             }
             None => Ok(None),
         }
@@ -610,7 +829,9 @@ pub struct ObserverFramer<F: Framer, C: Fn(&[u8])> {
 }
 
 impl<F: Framer, C: Fn(&[u8])> ObserverFramer<F, C> {
-    pub fn new(inner: F, callback: C) -> Self {
+    /// Wraps `inner` so `callback` is invoked with each payload before framing.
+    #[must_use]
+    pub const fn new(inner: F, callback: C) -> Self {
         Self { inner, callback }
     }
 }
@@ -627,13 +848,15 @@ impl<F: Framer, C: Fn(&[u8])> Framer for ObserverFramer<F, C> {
 /// Callback timing: Invoked exactly once per frame, after inner deframing succeeds.
 // Same conditional derives as `ObserverFramer`: usable with fn-pointer callbacks.
 #[derive(Debug, Clone, Copy)]
-pub struct ObserverDeframer<D: Deframer, C: Fn(&[u8])> {
+pub struct ObserverDeframer<D, C: Fn(&[u8])> {
     inner: D,
     callback: C,
 }
 
-impl<D: Deframer, C: Fn(&[u8])> ObserverDeframer<D, C> {
-    pub fn new(inner: D, callback: C) -> Self {
+impl<D, C: Fn(&[u8])> ObserverDeframer<D, C> {
+    /// Wraps `inner` so `callback` is invoked with each deframed payload.
+    #[must_use]
+    pub const fn new(inner: D, callback: C) -> Self {
         Self { inner, callback }
     }
 }
@@ -646,7 +869,10 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
     ) -> Result<Option<usize>> {
         match self.inner.read_and_deframe(reader, buffer)? {
             Some(n) => {
-                (self.callback)(&buffer[..n]);
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                (self.callback)(payload);
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -661,7 +887,10 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
     ) -> Result<Option<usize>> {
         match self.inner.read_after_length(reader, buffer, payload_len)? {
             Some(n) => {
-                (self.callback)(&buffer[..n]);
+                let payload = buffer.get(..n).ok_or_else(|| {
+                    Error::invalid_frame("deframer returned a payload length beyond its buffer")
+                })?;
+                (self.callback)(payload);
                 Ok(Some(n))
             }
             None => Ok(None),
@@ -669,7 +898,79 @@ impl<D: Deframer, C: Fn(&[u8])> Deframer for ObserverDeframer<D, C> {
     }
 }
 
+impl<D: SliceDeframer, C: Fn(&[u8])> SliceDeframer for ObserverDeframer<D, C> {
+    #[inline]
+    fn deframe_slice(&self, src: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+        match self.inner.deframe_slice(src, pos)? {
+            Some(range) => {
+                let payload = src.get(range.clone()).ok_or_else(|| {
+                    Error::invalid_frame(
+                        "deframer returned a payload range beyond its source slice",
+                    )
+                })?;
+                (self.callback)(payload);
+                Ok(Some(range))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
 impl<D: RetrySafeDeframer, C: Fn(&[u8])> RetrySafeDeframer for ObserverDeframer<D, C> {}
+
+//--- Framing Profile Implementations ---
+
+impl HasFramingProfile for DefaultFramer {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
+    }
+}
+
+impl HasFramingProfile for DefaultDeframer {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
+    }
+}
+
+impl<C: Checksum> HasFramingProfile for ChecksumFramer<C> {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(
+            FRAMING_GENERATION_V2,
+            self.checksum_alg.algo_id(),
+            C::SIZE as u8,
+        )
+    }
+}
+
+impl<C: Checksum> HasFramingProfile for ChecksumDeframer<C> {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(
+            FRAMING_GENERATION_V2,
+            self.checksum_alg.algo_id(),
+            C::SIZE as u8,
+        )
+    }
+}
+
+macro_rules! delegate_framing_profile {
+    ($($ty:ty where [$($bounds:tt)*]),* $(,)?) => {
+        $(
+            impl<$($bounds)*> HasFramingProfile for $ty {
+                fn framing_profile(&self) -> FramingProfile {
+                    self.inner.framing_profile()
+                }
+            }
+        )*
+    };
+}
+
+delegate_framing_profile!(
+    BoundedFramer<F> where [F: Framer + HasFramingProfile],
+    ValidatingFramer<F, V> where [F: Framer + HasFramingProfile, V: Validator],
+    ValidatingDeframer<D, V> where [D: HasFramingProfile, V: Validator],
+    ObserverFramer<F, C> where [F: Framer + HasFramingProfile, C: Fn(&[u8])],
+    ObserverDeframer<D, C> where [D: HasFramingProfile, C: Fn(&[u8])],
+);
 
 //--- Fluent Extension Traits ---
 
@@ -1089,37 +1390,43 @@ mod strategy_trait_tests {
     /// pointer here; capturing closures usually are not `Copy`.)
     #[test]
     fn strategy_types_are_debug_clone_copy() {
-        fn assert_common<T: std::fmt::Debug + Clone + Copy>(_: &T) {}
+        fn assert_framer<T: Framer + std::fmt::Debug + Clone + Copy>(_: &T) {}
+        fn assert_deframer<
+            T: Deframer + SliceDeframer + RetrySafeDeframer + std::fmt::Debug + Clone + Copy,
+        >(
+            _: &T,
+        ) {
+        }
         fn observe(_: &[u8]) {}
 
-        assert_common(&DefaultFramer);
-        assert_common(&DefaultDeframer::new().with_max_frame_len(1024));
-        assert_common(&BoundedFramer::new(DefaultFramer, 1024));
-        assert_common(&ValidatingFramer::new(DefaultFramer, NoValidator));
-        assert_common(&ValidatingDeframer::new(
+        assert_framer(&DefaultFramer);
+        assert_deframer(&DefaultDeframer::new().with_max_frame_len(1024));
+        assert_framer(&BoundedFramer::new(DefaultFramer, 1024));
+        assert_framer(&ValidatingFramer::new(DefaultFramer, NoValidator));
+        assert_deframer(&ValidatingDeframer::new(
             DefaultDeframer::new(),
             NoValidator,
         ));
-        assert_common(&ObserverFramer::new(DefaultFramer, observe as fn(&[u8])));
-        assert_common(&ObserverDeframer::new(
+        assert_framer(&ObserverFramer::new(DefaultFramer, observe as fn(&[u8])));
+        assert_deframer(&ObserverDeframer::new(
             DefaultDeframer::new(),
             observe as fn(&[u8]),
         ));
 
         #[cfg(feature = "xxhash")]
         {
-            assert_common(&ChecksumFramer::new(crate::XxHash64::new()));
-            assert_common(&ChecksumDeframer::new(crate::XxHash64::new()));
+            assert_framer(&ChecksumFramer::new(crate::XxHash64::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::XxHash64::new()));
         }
         #[cfg(feature = "crc32")]
         {
-            assert_common(&ChecksumFramer::new(crate::Crc32::new()));
-            assert_common(&ChecksumDeframer::new(crate::Crc32::new()));
+            assert_framer(&ChecksumFramer::new(crate::Crc32::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::Crc32::new()));
         }
         #[cfg(feature = "crc16")]
         {
-            assert_common(&ChecksumFramer::new(crate::Crc16::new()));
-            assert_common(&ChecksumDeframer::new(crate::Crc16::new()));
+            assert_framer(&ChecksumFramer::new(crate::Crc16::new()));
+            assert_deframer(&ChecksumDeframer::new(crate::Crc16::new()));
         }
     }
 }

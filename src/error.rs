@@ -1,3 +1,10 @@
+//! Error types ([`Error`], [`ErrorKind`], [`Result`]) and bidirectional `std::io::Error` conversions.
+//!
+//! Scope: pointer-sized boxed error taxonomy shared across framing, validation,
+//! durability, recovery, and manifest persistence; recovery and poisoning policy
+//! decisions live in [`recover`](mod@crate::recover), [`reader`](crate::reader), and
+//! [`writer`](crate::writer).
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -22,7 +29,12 @@ pub enum ErrorKind {
 
     /// Checksum mismatch error when calculated checksum doesn't match stored checksum.
     #[error("Checksum mismatch: expected {expected}, got {calculated}")]
-    ChecksumMismatch { expected: u64, calculated: u64 },
+    ChecksumMismatch {
+        /// Stored checksum read from the stream or manifest.
+        expected: u64,
+        /// Checksum calculated over the payload or file bytes.
+        calculated: u64,
+    },
 
     /// Invalid frame error for malformed frames (e.g., oversized length, policy limits).
     ///
@@ -54,6 +66,7 @@ pub enum ErrorKind {
     /// `validator` is typically the value returned by the validator's `.name()` method.
     #[error("Validation failed (validator: {validator}): {reason}")]
     ValidationFailed {
+        /// Diagnostic name of the validator that rejected the payload.
         validator: &'static str,
         /// `Cow` for the same reason as `InvalidFrame::message`: static reasons
         /// stay copy-free, dynamic ones (verifier output, formatted sizes) are
@@ -269,7 +282,7 @@ impl From<flatbuffers::InvalidFlatbuffer> for Error {
 /// surfaces `io::Error` at its boundaries can use `?` on flatstream results.
 ///
 /// The flatstream error becomes the I/O error's inner payload — recoverable via
-/// [`std::io::Error::get_ref`] / [`into_inner`](std::io::Error::into_inner), and
+/// [`std::io::Error::get_ref`] / `into_inner`, and
 /// forwarded by the I/O error's `Display`. An underlying [`ErrorKind::Io`]
 /// preserves its source kind, [`ErrorKind::UnexpectedEof`] maps to
 /// [`std::io::ErrorKind::UnexpectedEof`], and protocol/validation/durability

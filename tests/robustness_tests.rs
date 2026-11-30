@@ -15,18 +15,28 @@ fn oversized_length_returns_unexpected_eof() {
     let len_bytes = (len as u32).to_le_bytes();
     out[0..4].copy_from_slice(&len_bytes);
 
-    let mut reader = StreamReader::new(std::io::Cursor::new(out), DefaultDeframer::new());
+    let mut reader = StreamReader::new(std::io::Cursor::new(&out), DefaultDeframer::new());
     // The declared length exceeds the bytes available: the payload read hits EOF.
     let err = reader.read_message().unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnexpectedEof));
+
+    let mut slice_reader = SliceReader::new(&out, DefaultDeframer::new());
+    let slice_err = slice_reader.read_message().unwrap_err();
+    assert!(matches!(slice_err.kind(), ErrorKind::UnexpectedEof));
+    assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
+    assert_eq!(slice_reader.is_poisoned(), reader.is_poisoned());
 }
 
 /// WIRE_FORMAT_SPEC.md §6, exhaustively: truncate a valid multi-frame stream at
 /// EVERY byte offset. Complete frames must be yielded intact and in order; then
 /// the cut is a clean EOF if and only if it falls exactly on a frame boundary,
 /// otherwise `UnexpectedEof`. Never a wrong payload, never a panic. This
-/// subsumes the hand-picked torn-header and torn-checksum-field cases.
-fn truncation_sweep<F: Framer, D: Deframer>(framer: &F, make_deframer: impl Fn() -> D) {
+/// subsumes the hand-picked torn-header and torn-checksum-field cases, and runs
+/// against both `StreamReader` and `SliceReader` to prove byte-for-byte parity.
+fn truncation_sweep<F: Framer, D: Deframer + SliceDeframer>(
+    framer: &F,
+    make_deframer: impl Fn() -> D,
+) {
     let payloads: [&[u8]; 3] = [b"a", b"bb-bb", b"ccc-ccc-ccc"];
     let mut wire = Vec::new();
     let mut boundaries = vec![0usize];
@@ -37,22 +47,63 @@ fn truncation_sweep<F: Framer, D: Deframer>(framer: &F, make_deframer: impl Fn()
 
     for cut in 0..=wire.len() {
         let mut reader = StreamReader::new(std::io::Cursor::new(&wire[..cut]), make_deframer());
+        let mut slice_reader = SliceReader::new(&wire[..cut], make_deframer());
         let complete = boundaries.iter().filter(|&&b| b > 0 && b <= cut).count();
         for expected in payloads.iter().take(complete) {
-            let payload = reader.read_message().unwrap().expect("complete frame");
-            assert_eq!(payload, *expected, "cut at {cut}");
+            let frame = reader
+                .read_message_with_receipt()
+                .unwrap()
+                .expect("complete frame on Read path");
+            let slice_frame = slice_reader
+                .read_message_with_receipt()
+                .unwrap()
+                .expect("complete frame on Slice path");
+            assert_eq!(frame.payload, *expected, "cut at {cut}");
+            assert_eq!(slice_frame.payload, *expected, "slice cut at {cut}");
+            assert_eq!(
+                slice_frame.receipt, frame.receipt,
+                "receipt parity at {cut}"
+            );
+            assert_eq!(
+                slice_reader.bytes_consumed(),
+                reader.bytes_consumed(),
+                "bytes_consumed parity at {cut}"
+            );
         }
         if boundaries.contains(&cut) {
             assert!(
                 reader.read_message().unwrap().is_none(),
                 "cut at frame boundary {cut} must be clean EOF"
             );
+            assert!(
+                slice_reader.read_message().unwrap().is_none(),
+                "slice cut at frame boundary {cut} must be clean EOF"
+            );
+            assert!(!reader.is_poisoned());
+            assert!(!slice_reader.is_poisoned());
+            assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
         } else {
             let err = reader.read_message().unwrap_err();
+            let slice_err = slice_reader.read_message().unwrap_err();
             assert!(
                 matches!(err.kind(), ErrorKind::UnexpectedEof),
                 "cut inside a frame at {cut} must be UnexpectedEof, got {err:?}"
             );
+            assert!(
+                matches!(slice_err.kind(), ErrorKind::UnexpectedEof),
+                "slice cut inside a frame at {cut} must be UnexpectedEof, got {slice_err:?}"
+            );
+            assert!(reader.is_poisoned());
+            assert!(slice_reader.is_poisoned());
+            assert_eq!(
+                slice_reader.bytes_consumed(),
+                reader.bytes_consumed(),
+                "torn bytes_consumed parity at {cut}"
+            );
+            assert!(matches!(
+                slice_reader.read_message().unwrap_err().kind(),
+                ErrorKind::Poisoned
+            ));
         }
     }
 }
@@ -72,6 +123,22 @@ fn truncation_sweep_checksummed() {
     });
 }
 
+#[cfg(feature = "crc32")]
+#[test]
+fn truncation_sweep_crc32() {
+    truncation_sweep(&ChecksumFramer::new(Crc32::new()), || {
+        ChecksumDeframer::new(Crc32::new())
+    });
+}
+
+#[cfg(feature = "crc16")]
+#[test]
+fn truncation_sweep_crc16() {
+    truncation_sweep(&ChecksumFramer::new(Crc16::new()), || {
+        ChecksumDeframer::new(Crc16::new())
+    });
+}
+
 #[test]
 fn configured_bound_rejects_hostile_length_before_allocation() {
     // Purpose: The default accepts every valid FlatBuffer (up to 2 GiB), while
@@ -84,7 +151,7 @@ fn configured_bound_rejects_hostile_length_before_allocation() {
     data.extend_from_slice(b"short");
 
     let mut reader = StreamReader::new(
-        std::io::Cursor::new(data),
+        std::io::Cursor::new(&data),
         DefaultDeframer::new().with_max_frame_len(LIMIT),
     );
     let err = reader.read_message().unwrap_err();
@@ -99,6 +166,23 @@ fn configured_bound_rejects_hostile_length_before_allocation() {
         }
         other => panic!("expected InvalidFrame, got {other:?}"),
     }
+
+    let mut slice_reader =
+        SliceReader::new(&data, DefaultDeframer::new().with_max_frame_len(LIMIT));
+    let slice_err = slice_reader.read_message().unwrap_err();
+    match slice_err.into_kind() {
+        ErrorKind::InvalidFrame {
+            declared_len,
+            limit,
+            ..
+        } => {
+            assert_eq!(declared_len, Some(u32::MAX as usize));
+            assert_eq!(limit, Some(LIMIT));
+        }
+        other => panic!("expected InvalidFrame on slice path, got {other:?}"),
+    }
+    assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
+    assert_eq!(slice_reader.is_poisoned(), reader.is_poisoned());
 }
 
 #[cfg(any(feature = "xxhash", feature = "crc32", feature = "crc16"))]
@@ -106,7 +190,7 @@ fn configured_bound_rejects_hostile_length_before_allocation() {
 fn checksum_configured_bound_rejects_hostile_length_before_allocation() {
     use flatstream::checksum::Checksum;
 
-    fn check<C: Checksum>(checksum: C) {
+    fn check<C: Checksum + Copy>(checksum: C) {
         // The checksummed reader consumes the fixed-size checksum field as part
         // of its merged header, then must reject the hostile payload length
         // against the configured bound before sizing the payload buffer.
@@ -115,7 +199,7 @@ fn checksum_configured_bound_rejects_hostile_length_before_allocation() {
         data[..4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         let mut reader = StreamReader::new(
-            std::io::Cursor::new(data),
+            std::io::Cursor::new(&data),
             ChecksumDeframer::new(checksum).with_max_frame_len(LIMIT),
         );
         let err = reader.read_message().unwrap_err();
@@ -130,6 +214,25 @@ fn checksum_configured_bound_rejects_hostile_length_before_allocation() {
             }
             other => panic!("expected InvalidFrame, got {other:?}"),
         }
+
+        let mut slice_reader = SliceReader::new(
+            &data,
+            ChecksumDeframer::new(checksum).with_max_frame_len(LIMIT),
+        );
+        let slice_err = slice_reader.read_message().unwrap_err();
+        match slice_err.into_kind() {
+            ErrorKind::InvalidFrame {
+                declared_len,
+                limit,
+                ..
+            } => {
+                assert_eq!(declared_len, Some(u32::MAX as usize));
+                assert_eq!(limit, Some(LIMIT));
+            }
+            other => panic!("expected InvalidFrame on slice path, got {other:?}"),
+        }
+        assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
+        assert_eq!(slice_reader.is_poisoned(), reader.is_poisoned());
     }
 
     #[cfg(feature = "xxhash")]
@@ -157,7 +260,7 @@ fn default_bound_is_flatbuffers_max_and_wire_ceiling_is_opt_in() {
     // default before any allocation is sized from it...
     let mut hostile = u32::MAX.to_le_bytes().to_vec();
     hostile.extend_from_slice(b"short");
-    let mut reader = StreamReader::new(std::io::Cursor::new(hostile), DefaultDeframer::new());
+    let mut reader = StreamReader::new(std::io::Cursor::new(&hostile), DefaultDeframer::new());
     let err = reader.read_message().unwrap_err();
     match err.into_kind() {
         ErrorKind::InvalidFrame {
@@ -171,9 +274,27 @@ fn default_bound_is_flatbuffers_max_and_wire_ceiling_is_opt_in() {
         other => panic!("expected InvalidFrame, got {other:?}"),
     }
 
-    // ...while a multi-MiB frame over a typical operational bound (16 MiB)
-    // reads back byte-identically through the default.
+    let mut slice_reader = SliceReader::new(&hostile, DefaultDeframer::new());
+    let slice_err = slice_reader.read_message().unwrap_err();
+    match slice_err.into_kind() {
+        ErrorKind::InvalidFrame {
+            declared_len,
+            limit,
+            ..
+        } => {
+            assert_eq!(declared_len, Some(u32::MAX as usize));
+            assert_eq!(limit, Some(DEFAULT_MAX_FRAME_LEN));
+        }
+        other => panic!("expected InvalidFrame on slice path, got {other:?}"),
+    }
+
+    // ...while a multi-MiB frame over a typical operational bound (16 MiB;
+    // scaled down under Miri so the interpreter does not spend hours copying
+    // 16 MiB byte-by-byte) reads back byte-identically through the default.
+    #[cfg(not(miri))]
     const TIGHT: usize = 16 * 1024 * 1024;
+    #[cfg(miri)]
+    const TIGHT: usize = 1024;
     let payload = vec![0x5Au8; TIGHT + 1];
     let mut out = Vec::new();
     DefaultFramer.frame_and_write(&mut out, &payload).unwrap();
@@ -185,8 +306,16 @@ fn default_bound_is_flatbuffers_max_and_wire_ceiling_is_opt_in() {
     let err = bounded.read_message().unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 
+    let mut slice_bounded =
+        SliceReader::new(&out, DefaultDeframer::new().with_max_frame_len(TIGHT));
+    let slice_err = slice_bounded.read_message().unwrap_err();
+    assert!(matches!(slice_err.kind(), ErrorKind::InvalidFrame { .. }));
+
     let mut default = StreamReader::new(std::io::Cursor::new(&out), DefaultDeframer::new());
     assert_eq!(default.read_message().unwrap().unwrap(), payload);
+
+    let mut slice_default = SliceReader::new(&out, DefaultDeframer::new());
+    assert_eq!(slice_default.read_message().unwrap().unwrap(), payload);
 }
 
 #[test]
@@ -290,9 +419,179 @@ fn corrupted_checksum_region_returns_mismatch() {
     }
 
     let mut reader = StreamReader::new(
-        std::io::Cursor::new(out),
+        std::io::Cursor::new(&out),
         ChecksumDeframer::new(XxHash64::new()),
     );
     let err = reader.read_message().unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::ChecksumMismatch { .. }));
+
+    let mut slice_reader = SliceReader::new(&out, ChecksumDeframer::new(XxHash64::new()));
+    let slice_err = slice_reader.read_message().unwrap_err();
+    assert!(matches!(
+        slice_err.kind(),
+        ErrorKind::ChecksumMismatch { .. }
+    ));
+    assert_eq!(slice_reader.bytes_consumed(), reader.bytes_consumed());
+    assert_eq!(slice_reader.is_poisoned(), reader.is_poisoned());
+}
+
+#[test]
+fn fuzz_dictionary_length_prefix_boundaries_and_table_root_edges() {
+    const LIMIT: usize = 1024;
+    let valid_empty_table: [u8; 12] = [8, 0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0];
+    let oob_root_table: [u8; 12] = [12, 0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0];
+    let unaligned_root: [u8; 8] = [5, 0, 0, 0, 0, 0, 0, 0];
+    let zero_soffset: [u8; 8] = [4, 0, 0, 0, 0, 0, 0, 0];
+    let oob_vtable: [u8; 8] = [4, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff];
+
+    let mut cases: Vec<Vec<u8>> = vec![Vec::new()];
+    for len in [
+        0u32,
+        1,
+        4,
+        8,
+        12,
+        28,
+        64,
+        LIMIT as u32,
+        (LIMIT + 1) as u32,
+        DEFAULT_MAX_FRAME_LEN as u32,
+        (DEFAULT_MAX_FRAME_LEN as u32) + 1,
+        u32::MAX,
+    ] {
+        cases.push(len.to_le_bytes().to_vec());
+    }
+
+    for payload in [
+        &[][..],
+        &[0x00][..],
+        &[0x04, 0x00, 0x00, 0x00][..],
+        &valid_empty_table[..],
+        &oob_root_table[..],
+        &unaligned_root[..],
+        &zero_soffset[..],
+        &oob_vtable[..],
+    ] {
+        let mut framed = Vec::new();
+        DefaultFramer.frame_and_write(&mut framed, payload).unwrap();
+        cases.push(framed);
+    }
+
+    let mut multi_validation_fail = Vec::new();
+    for p in [
+        &valid_empty_table[..],
+        &unaligned_root[..],
+        &valid_empty_table[..],
+    ] {
+        DefaultFramer
+            .frame_and_write(&mut multi_validation_fail, p)
+            .unwrap();
+    }
+    cases.push(multi_validation_fail);
+
+    let mut multi_over_limit = Vec::new();
+    DefaultFramer
+        .frame_and_write(&mut multi_over_limit, &valid_empty_table)
+        .unwrap();
+    multi_over_limit.extend_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+    cases.push(multi_over_limit);
+
+    let plain = DefaultDeframer::new().with_max_frame_len(LIMIT);
+    let validated = plain.with_validator(TableRootValidator::new());
+    for data in &cases {
+        assert_reader_slice_parity(data, plain);
+        assert_reader_slice_parity(data, validated);
+    }
+}
+
+#[cfg(any(feature = "xxhash", feature = "crc32", feature = "crc16"))]
+#[test]
+fn fuzz_promoted_checksum_and_validator_multi_frame_parity() {
+    use flatstream::checksum::Checksum;
+
+    fn run_for_checksum<C: Checksum + Copy>(checksum: C) {
+        const LIMIT: usize = 512;
+        let valid_empty_table: [u8; 12] = [8, 0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0];
+        let unaligned_root: [u8; 8] = [5, 0, 0, 0, 0, 0, 0, 0];
+        let framer = ChecksumFramer::new(checksum);
+        let deframer = ChecksumDeframer::new(checksum)
+            .with_max_frame_len(LIMIT)
+            .with_validator(TableRootValidator::new());
+
+        // Case 1: Frame 0 valid table, Frame 1 valid checksum but invalid table root.
+        let mut s1 = Vec::new();
+        framer.frame_and_write(&mut s1, &valid_empty_table).unwrap();
+        let f0_end = s1.len();
+        framer.frame_and_write(&mut s1, &unaligned_root).unwrap();
+        assert_reader_slice_parity(&s1, deframer);
+        let mut sr = StreamReader::new(std::io::Cursor::new(&s1), deframer);
+        assert!(sr.read_message_with_receipt().unwrap().is_some());
+        assert!(matches!(
+            sr.read_message_with_receipt().unwrap_err().kind(),
+            ErrorKind::ValidationFailed { .. }
+        ));
+
+        // Case 2: Frame 0 valid table, Frame 1 corrupted checksum byte.
+        let mut s2 = Vec::new();
+        framer.frame_and_write(&mut s2, &valid_empty_table).unwrap();
+        framer.frame_and_write(&mut s2, &valid_empty_table).unwrap();
+        s2[f0_end + 4] ^= 0x80;
+        assert_reader_slice_parity(&s2, deframer);
+
+        // Case 3: Frame 0 valid table, Frame 1 over-bound length prefix.
+        let mut s3 = Vec::new();
+        framer.frame_and_write(&mut s3, &valid_empty_table).unwrap();
+        s3.extend_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+        s3.extend(std::iter::repeat_n(0xAAu8, C::SIZE));
+        assert_reader_slice_parity(&s3, deframer);
+    }
+
+    #[cfg(feature = "xxhash")]
+    run_for_checksum(XxHash64::new());
+    #[cfg(feature = "crc32")]
+    run_for_checksum(Crc32::new());
+    #[cfg(feature = "crc16")]
+    run_for_checksum(Crc16::new());
+}
+
+fn assert_reader_slice_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: D) {
+    let mut sr = StreamReader::new(std::io::Cursor::new(data), deframer);
+    let mut br = SliceReader::new(data, deframer);
+    loop {
+        match (
+            sr.read_message_with_receipt(),
+            br.read_message_with_receipt(),
+        ) {
+            (Ok(Some(sf)), Ok(Some(bf))) => {
+                assert_eq!((sf.payload, sf.receipt), (bf.payload, bf.receipt));
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+            }
+            (Ok(None), Ok(None)) => {
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+                break;
+            }
+            (Err(se), Err(be)) => {
+                assert_eq!(
+                    std::mem::discriminant(se.kind()),
+                    std::mem::discriminant(be.kind())
+                );
+                assert_eq!(sr.bytes_consumed(), br.bytes_consumed());
+                assert_eq!(sr.is_poisoned(), br.is_poisoned());
+                if sr.is_poisoned() {
+                    assert!(matches!(
+                        sr.read_message().unwrap_err().kind(),
+                        ErrorKind::Poisoned
+                    ));
+                    assert!(matches!(
+                        br.read_message().unwrap_err().kind(),
+                        ErrorKind::Poisoned
+                    ));
+                }
+                break;
+            }
+            (s, b) => panic!("parity mismatch: {s:?} vs {b:?}"),
+        }
+    }
 }

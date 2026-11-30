@@ -1,8 +1,17 @@
-# Benchmark Comparison: Current Benchmarks and How to Reproduce
+# Benchmark Comparison: Historical v1 vs v2 Analysis and Reproduction Notes
+
+> **Historical context:** The v1-vs-v2 timings and percentages below record the
+> original v2 trait-architecture refactor on earlier hardware and toolchains.
+> For the current `v0.2.9` isolated comparative results (`FlatStream` vs.
+> `bincode` and `serde_json` across `borrowed_frame_only`,
+> `borrowed_fields_consumed`, and `owned_fields_consumed`), see
+> [`FINDINGS_COMPARATIVE.md`](FINDINGS_COMPARATIVE.md) and the
+> `README.md` "Benchmarking and updating performance figures" section
+> (`scripts/bench_isolated.sh`).
 
 ## Overview
 
-This document outlines how to reproduce the current benchmark results in this repository and how to interpret them. It supersedes older v1 vs v2 narratives with concrete, runnable benchmark groups present in `benches/`.
+This document records the historical v1 vs v2 benchmark comparison and outlines how the core benchmark groups in `benches/` are structured.
 
 ## Initial Hypothesis
 
@@ -50,7 +59,7 @@ The benches emit Criterion medians and iteration counts for named groups such as
 - `write_default_framer_100_messages`
 - `read_default_deframer_100_messages`
 - `zero_allocation_reading_100_messages`
-- Comparative: `flatstream_default`, `flatstream_default_unsafe_read`, `flatstream_xxhash64`, `bincode`, `serde_json`
+- Comparative: `flatstream_default`, `flatstream_xxhash64`, `flatstream_crc32`, `flatstream_default_fields_vector`, `flatstream_slice_table_verified_fields`, `flatstream_table_verified_fields`, `bincode`, `bincode_reused_buf`, `serde_json`
 
 ## Critical Discovery: Benchmark Differences
 
@@ -243,7 +252,6 @@ The refactoring to v2 was a **complete success**, delivering both performance im
 
 ## Related Documentation
 
-- **[V2.5 Implementation Report](V2_5_IMPLEMENTATION_REPORT.md)**: Complete documentation of the v2.5 "Processor API" implementation and its performance validation against v2
-- **[V2.5 Migration Guide](V2_5_MIGRATION_GUIDE.md)**: Step-by-step guide for migrating from v2 to v2.5 
-
- 
+- **[V2.5 Implementation Report](../archive/V2_5_IMPLEMENTATION_REPORT.md)**: Complete documentation of the v2.5 "Processor API" implementation and its performance validation against v2
+- **[V2.5 Migration Guide](../archive/V2_5_MIGRATION_GUIDE.md)**: Step-by-step guide for migrating from v2 to v2.5
+- **[Comparative Benchmark Findings](FINDINGS_COMPARATIVE.md)**: Isolated `v0.2.9` equal-work comparison against `bincode` and `serde_json`

@@ -20,16 +20,27 @@
 //! already-allocated buffer reports a clean zero here. This pins the
 //! allocation half of the steady-state claim only.
 
+// Under Miri a custom global allocator's counting is meaningless and slow;
+// compile the binary out cleanly if invoked via `cargo miri test`.
+#![cfg(not(miri))]
+
+#[path = "harness/common.rs"]
+mod common;
+
+use common::StrRoot;
 use flatbuffers::FlatBufferBuilder;
+use flatstream::manifest::DigestWriter;
+use flatstream::policy::AdaptiveWatermarkPolicy;
 use flatstream::{
-    read_frame_at, DefaultDeframer, DefaultFramer, DeframerExt, Durable, Framer, PostWriteEvent,
-    PostWriteOutcome, StreamReader, StreamSerialize, StreamWriter, SyncEveryInterval,
-    SyncEveryNFrames, SyncMode, TableRootValidator,
+    read_frame_at, recover_with, DefaultDeframer, DefaultFramer, DeframerExt, Durable, Framer,
+    PostWriteEvent, PostWriteOutcome, RecoveryEnd, SliceReader, StreamReader, StreamSerialize,
+    StreamWriter, SyncEveryInterval, SyncEveryNFrames, SyncMode, TableRootValidator,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -664,5 +675,367 @@ fn a_growing_frame_reallocs_exactly_once_then_settles() {
             reallocs: 0
         },
         "the frame after growth must be free"
+    );
+}
+
+#[test]
+fn slice_reader_allocates_nothing_from_the_very_first_frame() {
+    // Unlike StreamReader, which grows an internal buffer on its first frames,
+    // SliceReader borrows directly from the source slice and must allocate
+    // zero times from frame 0 onward — even across growing payload sizes.
+    let mut bytes = Vec::new();
+    {
+        let mut builder = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        let mut writer = StreamWriter::new(&mut bytes, DefaultFramer);
+        for i in 0..MEASURED {
+            build(&mut builder, (i % 8 + 1) * 64);
+            writer.write_finished(&mut builder).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
+    let (counts, read) = measure(|| {
+        let mut reader = SliceReader::new(&bytes, DefaultDeframer::new());
+        let mut read = 0usize;
+        while let Some(frame) = reader.read_message_with_receipt().unwrap() {
+            read += frame.payload.len().min(1);
+        }
+        read
+    });
+
+    assert_eq!(read, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "SliceReader must allocate zero times from the first frame without warmup"
+    );
+}
+
+#[test]
+fn fresh_slice_reader_per_lookup_allocates_nothing() {
+    // Compare with `fresh_reader_per_lookup_allocates_each_time`: constructing a
+    // fresh SliceReader over an indexed subslice has no internal Vec<u8> and
+    // must allocate zero times per point lookup.
+    let mut bytes = Vec::new();
+    let receipt;
+    {
+        let mut builder = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        build(&mut builder, MAX_PAYLOAD);
+        let mut writer = StreamWriter::new(&mut bytes, DefaultFramer);
+        receipt = writer.write_finished_with_receipt(&mut builder).unwrap();
+    }
+
+    let start = receipt.frame_start as usize;
+    let (counts, touched) = measure(|| {
+        let mut touched = 0usize;
+        for _ in 0..MEASURED {
+            let mut reader = SliceReader::new(&bytes[start..], DefaultDeframer::new())
+                .with_start_offset(receipt.frame_start)
+                .unwrap();
+            let frame = reader.read_message_with_receipt().unwrap().unwrap();
+            touched += frame.payload.len().min(1);
+        }
+        touched
+    });
+
+    assert_eq!(touched, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "fresh SliceReader per lookup"
+    );
+}
+
+#[cfg(feature = "crc32")]
+#[test]
+fn checksummed_validating_slice_reader_allocates_nothing_without_warmup() {
+    use flatstream::{ChecksumDeframer, ChecksumFramer, Crc32};
+
+    let table = {
+        let mut b = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        let start = b.start_table();
+        let root = b.end_table(start);
+        b.finish(root, None);
+        b.finished_data().to_vec()
+    };
+
+    let mut bytes = Vec::new();
+    let framer = ChecksumFramer::new(Crc32::new());
+    for _ in 0..MEASURED {
+        framer.frame_and_write(&mut bytes, &table).unwrap();
+    }
+
+    let (counts, read) = measure(|| {
+        let deframer =
+            ChecksumDeframer::new(Crc32::new()).with_validator(TableRootValidator::new());
+        let mut reader = SliceReader::new(&bytes, deframer);
+        let mut read = 0usize;
+        while let Some(payload) = reader.read_message().unwrap() {
+            read += payload.len().min(1);
+        }
+        read
+    });
+
+    assert_eq!(read, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "checksummed + validating SliceReader without warmup"
+    );
+}
+
+struct Rewindable<'a> {
+    bytes: &'a [u8],
+    position: Rc<Cell<usize>>,
+}
+
+impl Read for Rewindable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let position = self.position.get();
+        let remaining = &self.bytes[position..];
+        let n = remaining.len().min(buf.len());
+        buf[..n].copy_from_slice(&remaining[..n]);
+        self.position.set(position + n);
+        Ok(n)
+    }
+}
+
+fn rewindable(bytes: &[u8]) -> (Rewindable<'_>, Rc<Cell<usize>>) {
+    let position = Rc::new(Cell::new(0));
+    (
+        Rewindable {
+            bytes,
+            position: Rc::clone(&position),
+        },
+        position,
+    )
+}
+
+#[test]
+fn steady_state_process_all_and_messages_allocate_nothing() {
+    let mut out = Vec::new();
+    for _ in 0..MEASURED {
+        DefaultFramer.frame_and_write(&mut out, b"x").unwrap();
+    }
+
+    let (source, position) = rewindable(&out);
+    let mut r = StreamReader::new(source, DefaultDeframer::new());
+    r.process_all(|_| Ok(())).unwrap();
+    position.set(0);
+    let (counts, _) = measure(|| r.process_all(|_| Ok(())).unwrap());
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "steady-state process_all"
+    );
+
+    let (source, position) = rewindable(&out);
+    let mut r = StreamReader::new(source, DefaultDeframer::new());
+    r.process_all(|_| Ok(())).unwrap();
+    position.set(0);
+    let (counts, seen) = measure(|| {
+        let mut seen = 0usize;
+        let mut it = r.messages();
+        while let Some(p) = it.next().unwrap() {
+            seen += p.len().min(1);
+        }
+        seen
+    });
+    assert_eq!(seen, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "steady-state messages()"
+    );
+}
+
+#[test]
+fn steady_state_typed_paths_allocate_nothing() {
+    let mut out = Vec::new();
+    {
+        let mut b = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+        for _ in 0..MEASURED {
+            build(&mut b, 64);
+            DefaultFramer
+                .frame_and_write(&mut out, b.finished_data())
+                .unwrap();
+        }
+    }
+
+    let (source, position) = rewindable(&out);
+    let mut r = StreamReader::new(source, DefaultDeframer::new());
+    r.process_typed::<StrRoot, _>(|_| Ok(())).unwrap();
+    position.set(0);
+    let (counts, _) = measure(|| r.process_typed::<StrRoot, _>(|_| Ok(())).unwrap());
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "steady-state process_typed"
+    );
+
+    let (source, position) = rewindable(&out);
+    let mut r = StreamReader::new(source, DefaultDeframer::new());
+    r.process_typed::<StrRoot, _>(|_| Ok(())).unwrap();
+    position.set(0);
+    let (counts, seen) = measure(|| {
+        let mut seen = 0usize;
+        let mut it = r.typed_messages::<StrRoot>();
+        while let Some(root) = it.next().unwrap() {
+            seen += root.len().min(1);
+        }
+        seen
+    });
+    assert_eq!(seen, MEASURED);
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "steady-state typed_messages"
+    );
+
+    let (counts, _) = measure(|| {
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        sr.process_all(|_| Ok(())).unwrap();
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        let mut it = sr.messages();
+        while let Some(_p) = it.next().unwrap() {}
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        sr.process_typed::<StrRoot, _>(|_| Ok(())).unwrap();
+        let mut sr = SliceReader::new(&out, DefaultDeframer::new());
+        let mut tit = sr.typed_messages::<StrRoot>();
+        while let Some(_root) = tit.next().unwrap() {}
+    });
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "SliceReader raw and typed paths without warmup"
+    );
+}
+
+#[test]
+fn steady_state_installed_memory_policy_allocates_nothing() {
+    // Count-based AdaptiveWatermarkPolicy without cooldown performs pure
+    // arithmetic (zero clock reads), and baseline=1 keeps the gate open so the
+    // policy is consulted on every message.
+    let mut w = StreamWriter::new(FixedSink::new(1 << 20), DefaultFramer)
+        .with_memory_policy(AdaptiveWatermarkPolicy::new(1_000_000, u32::MAX).with_baseline(1));
+    w.write(&"warmup message").unwrap();
+    let (counts, _) = measure(|| {
+        for _ in 0..MEASURED {
+            w.write(&"steady state msg").unwrap();
+        }
+    });
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "policy-installed steady-state writes"
+    );
+
+    let mut out = Vec::new();
+    {
+        let mut sw = StreamWriter::new(Cursor::new(&mut out), DefaultFramer);
+        for _ in 0..MEASURED {
+            sw.write(&"payload").unwrap();
+        }
+    }
+    let (source, position) = rewindable(&out);
+    let mut r = StreamReader::new(source, DefaultDeframer::new())
+        .with_memory_policy(AdaptiveWatermarkPolicy::new(1_000_000, u32::MAX).with_baseline(1));
+    r.process_all(|_| Ok(())).unwrap();
+    position.set(0);
+    let (counts, _) = measure(|| r.process_all(|_| Ok(())).unwrap());
+    assert_eq!(
+        counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "policy-installed steady-state reads"
+    );
+}
+
+#[test]
+fn steady_state_digest_writer_and_recover_with_allocate_nothing() {
+    let mut builder = FlatBufferBuilder::with_capacity(MAX_PAYLOAD * 4);
+    build(&mut builder, MAX_PAYLOAD);
+
+    let mut writer = StreamWriter::new(DigestWriter::new(FixedSink::new(1 << 20)), DefaultFramer);
+    for _ in 0..WARMUP {
+        writer.write_finished(&mut builder).unwrap();
+    }
+    let (write_counts, _) = measure(|| {
+        for _ in 0..MEASURED {
+            writer.write_finished(&mut builder).unwrap();
+        }
+    });
+    assert_eq!(
+        write_counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "DigestWriter steady-state writes"
+    );
+
+    let digest_writer = writer.into_inner();
+    let (sink, digest) = digest_writer.into_parts();
+    assert!(digest.byte_len() > 0);
+
+    let deframer = DefaultDeframer::new();
+    let mut scratch = Vec::new();
+    // Warm caller-owned scratch once, then recover the stream again with zero allocs.
+    let warm = recover_with(&mut Cursor::new(&sink.buf), deframer, &mut scratch, |_| {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(warm.end, RecoveryEnd::CleanEof);
+    assert_eq!(warm.frames, (WARMUP + MEASURED) as u64);
+
+    let (recover_counts, report) = measure(|| {
+        recover_with(
+            &mut Cursor::new(&sink.buf),
+            deframer,
+            &mut scratch,
+            |frame| {
+                let _ = frame.payload.len();
+                Ok(())
+            },
+        )
+        .unwrap()
+    });
+    assert_eq!(report.frames, (WARMUP + MEASURED) as u64);
+    assert_eq!(
+        recover_counts,
+        Counts {
+            allocs: 0,
+            reallocs: 0
+        },
+        "recover_with with warmed scratch"
     );
 }

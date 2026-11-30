@@ -3,6 +3,9 @@
 //! This module defines the `Validator` trait and core implementations that can be
 //! composed with any `Framer`/`Deframer` via adapters. It mirrors the checksum
 //! strategy pattern to preserve orthogonality and zero-cost opt-out.
+//!
+//! Scope: stateless inspection of already-deframed payload slices (`&[u8]`);
+//! wire-header length bounds and checksums live in [`framing`](crate::framing).
 
 use crate::error::{Error, Result};
 use std::fmt;
@@ -58,16 +61,29 @@ pub struct TableRootValidator {
 }
 
 impl TableRootValidator {
-    /// Creates a new `TableRootValidator` with conservative defaults.
-    pub fn new() -> Self {
+    /// Default nested-table recursion ceiling (`64`), matching
+    /// `flatbuffers::VerifierOptions::default()` to bound stack and verifier work
+    /// on deeply nested or adversarial tables.
+    pub const DEFAULT_MAX_DEPTH: usize = 64;
+
+    /// Default per-buffer visited-table ceiling (`1_000_000`), matching
+    /// `flatbuffers::VerifierOptions::default()` to prevent DAG-sharing
+    /// amplification attacks while permitting large legitimate payloads.
+    pub const DEFAULT_MAX_TABLES: usize = 1_000_000;
+
+    /// Creates a new `TableRootValidator` with [`DEFAULT_MAX_DEPTH`](Self::DEFAULT_MAX_DEPTH)
+    /// and [`DEFAULT_MAX_TABLES`](Self::DEFAULT_MAX_TABLES).
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
-            max_depth: 64,
-            max_tables: 1_000_000,
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_tables: Self::DEFAULT_MAX_TABLES,
         }
     }
 
     /// Creates a validator with explicit verification limits.
-    pub fn with_limits(max_depth: usize, max_tables: usize) -> Self {
+    #[must_use]
+    pub const fn with_limits(max_depth: usize, max_tables: usize) -> Self {
         Self {
             max_depth,
             max_tables,
@@ -84,7 +100,8 @@ impl Default for TableRootValidator {
 impl Validator for TableRootValidator {
     #[inline]
     fn validate(&self, payload: &[u8]) -> Result<()> {
-        // Fast path trivial size sanity check; avoids constructing options for empty buffers.
+        // Bounds guard: a valid FlatBuffer begins with a 4-byte root offset,
+        // and the slice index below reads `payload[0..4]` directly.
         if payload.len() < 4 {
             return Err(Error::validation_failed(
                 self.name(),
@@ -98,14 +115,14 @@ impl Validator for TableRootValidator {
             ..Default::default()
         };
 
-        // Type-agnostic structural verification: manually compute the root table position
-        // from the uoffset at start of the buffer and ask the verifier to visit the table.
         let mut verifier = flatbuffers::Verifier::new(&opts, payload);
 
+        // `root_rel` is read directly from untrusted bytes and may exceed `payload.len()`;
+        // `Verifier::visit_table` checks alignment, bounds, and the vtable soffset before
+        // dereferencing, and `.finish()` pops the verifier's depth accounting.
         let root_rel =
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
 
-        // Validate table structure at computed position.
         verifier
             .visit_table(root_rel)
             .map(|tv| tv.finish())
@@ -127,7 +144,11 @@ pub struct SizeValidator {
 }
 
 impl SizeValidator {
-    pub fn new(min_size: usize, max_size: usize) -> Self {
+    /// Creates a validator accepting payloads whose byte length lies in `min_size..=max_size`.
+    ///
+    /// If `min_size > max_size`, the range is empty and every payload is rejected.
+    #[must_use]
+    pub const fn new(min_size: usize, max_size: usize) -> Self {
         Self { min_size, max_size }
     }
 }
@@ -166,6 +187,8 @@ pub struct CompositeValidator {
 }
 
 impl CompositeValidator {
+    /// Creates an empty `CompositeValidator` pipeline.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             validators: Vec::new(),

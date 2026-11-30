@@ -6,11 +6,21 @@
 > ideas, not as current results or release requirements. Do not quote them or
 > use them to accept/reject a change.
 >
-> **Current workflow (2026-08-01):** follow the README's "Benchmarking and
+> **Current workflow (2026-11-09):** follow the README's "Benchmarking and
 > updating performance figures" section. Use
 > `scripts/bench_isolated.sh`, compare A/B arms collected inside the same
 > isolated run, retain the stamped raw snapshot locally, and commit a completed
 > findings document. Cross-run Criterion baselines are local triage only.
+>
+> **A6 bench-suite consolidation note:** The three former agent-like mixed
+> workload targets (`benches/memory_pressure_benchmark.rs`,
+> `benches/long_running_agent_benchmark.rs`, and
+> `benches/sustained_performance_benchmark.rs`) are consolidated into one
+> parameterized target, `benches/agent_workloads.rs` (`agent_workloads/memory_pressure`,
+> `agent_workloads/long_running_agent`, `agent_workloads/sustained_after_burst`).
+> Because renaming Criterion groups orphans any older machine-local baselines
+> under `target/criterion/`, re-save local baselines after consolidation using
+> matching feature flags (e.g. `--features comparative_bench,all_checksums`).
 
 ## Overview
 

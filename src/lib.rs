@@ -15,10 +15,11 @@
 //!
 //! * **Composable Architecture**: Separate traits for serialization, framing, and checksums
 //! * **Flexible Framing**: Choose between simple length-prefixed or checksum-protected framing
-//! * **Borrowed Payload Access**: Direct `&[u8]` access through the Processor API
+//! * **Borrowed Payload Access**: Direct `&[u8]` access through `StreamReader` (buffer-reusing over `Read`) and `SliceReader` (zero-copy `&'src [u8]` sub-slicing over borrowed wire slices such as `mmap` or in-memory buffers)
 //! * **Memory Efficient**: Reusable buffers and minimal allocations
 //! * **Type Safe**: Generic over I/O types and framing strategies
 //! * **Journal Recovery**: Strict torn-tail detection with exact truncation offsets
+//! * **Durable Manifests**: Crash-safe segment-set manifests pinning framing, checksum, and schema generations for headerless streams
 //! * **Durability Policies**: Static group-commit cadence with durable watermarks
 //! * **Positioned Reads**: Forward receipts and caller-scratch indexed lookup
 //!
@@ -76,11 +77,11 @@
 //!
 //! ## Architecture
 //!
-//! The library is built around three core traits:
+//! The library is built around composable traits:
 //!
-//! * **`StreamSerialize`**: User types implement this to define how they serialize to FlatBuffers
+//! * **`StreamSerialize` / `StreamDeserialize`**: User types implement these to define how they serialize to and deserialize from FlatBuffers payloads
 //! * **`Framer`**: Defines how messages are framed in the byte stream (e.g., with/without checksums)
-//! * **`Deframer`**: Defines how messages are parsed from the byte stream
+//! * **`Deframer` / `SliceDeframer`**: Define how messages are parsed from `std::io::Read` sources (`StreamReader`) or directly from borrowed `&[u8]` wire slices (`SliceReader`)
 //!
 //! This separation allows for maximum flexibility and composability.
 //!
@@ -114,11 +115,13 @@
 // The default build is provably free of `unsafe`: the only unsafe block in the
 // crate is the opt-in `unsafe_typed` verification-skipping path (reader.rs).
 #![cfg_attr(not(feature = "unsafe_typed"), forbid(unsafe_code))]
+#![warn(missing_docs)]
 
 pub mod checksum;
 pub mod durability;
 pub mod error;
 pub mod framing;
+pub mod manifest;
 pub mod policy;
 pub mod reader;
 pub mod recover;
@@ -127,7 +130,7 @@ pub mod validation;
 pub mod writer;
 
 // Re-export the main public API for user convenience.
-pub use checksum::NoChecksum;
+pub use checksum::{Checksum, ChecksumAlgoId, NoChecksum};
 pub use durability::{
     AnySync, Durable, NoSync, SyncEveryBytes, SyncEveryFrame, SyncEveryInterval, SyncEveryNFrames,
     SyncInfo, SyncMode, SyncPolicy, SyncPolicyExt, Syncing,
@@ -135,17 +138,23 @@ pub use durability::{
 pub use error::{Error, ErrorKind, Result};
 pub use framing::{
     BoundedFramer, DefaultDeframer, DefaultFramer, Deframer, DeframerExt, Framer, FramerExt,
-    ObserverDeframer, ObserverFramer, RetrySafeDeframer, ValidatingDeframer, ValidatingFramer,
-    DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
+    ObserverDeframer, ObserverFramer, RetrySafeDeframer, SliceDeframer, ValidatingDeframer,
+    ValidatingFramer, DEFAULT_MAX_FRAME_LEN, MAX_WIRE_FRAME_LEN,
+};
+pub use manifest::{
+    FramingProfile, HasFramingProfile, Manifest, SegmentEntry, SegmentState, SequenceRange,
 };
 pub use policy::{
     AdaptiveWatermarkPolicy, Clock, MemoryPolicy, MonotonicClock, NoMemoryPolicy, NoOpPolicy,
     ReclamationInfo, ReclamationReason, SizeThresholdPolicy,
 };
 pub use reader::{
-    read_frame_at, Messages, ReadFrame, ReaderMemoryPolicy, StreamReader, TypedMessages,
+    read_frame_at, Messages, ReadFrame, ReaderMemoryPolicy, SliceMessages, SliceReader,
+    SliceTypedMessages, StreamReader, TypedMessages,
 };
-pub use recover::{recover, recover_file, RecoveryEnd, RecoveryReport};
+pub use recover::{
+    recover, recover_file, recover_file_with, recover_with, RecoveryEnd, RecoveryReport,
+};
 pub use traits::StreamDeserialize;
 pub use traits::StreamSerialize;
 pub use validation::{

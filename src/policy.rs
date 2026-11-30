@@ -1,5 +1,9 @@
 //! Memory reclamation policies for `StreamWriter` and `StreamReader`.
 //!
+//! Scope: pure buffer-reclamation heuristics ([`MemoryPolicy`]) and monotonic
+//! clock injection ([`Clock`]); actual builder replacement and deferred reader
+//! buffer shrinking live in [`writer`](crate::writer) and [`reader`](crate::reader).
+//!
 //! # The High-Water Mark Problem
 //!
 //! Standard `FlatBufferBuilder`s (and the reader's internal buffer) grow to
@@ -55,9 +59,13 @@ pub enum ReclamationReason {
 /// the start of the next read so the payload just returned is never invalidated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationInfo {
+    /// Policy condition that triggered reclamation.
     pub reason: ReclamationReason,
+    /// Byte length of the message that immediately preceded reclamation.
     pub last_message_size: usize,
+    /// Buffer capacity in bytes before reclamation.
     pub capacity_before: usize,
+    /// Configured baseline (writer) or post-shrink capacity (reader) in bytes.
     pub capacity_after: usize,
 }
 
@@ -279,7 +287,9 @@ impl<C: Clock> MemoryPolicy for AdaptiveWatermarkPolicy<C> {
         current_capacity: usize,
     ) -> Option<ReclamationReason> {
         if last_message_size == 0 {
-            // Avoid division-by-zero style logic; treat as no signal
+            // A zero-byte payload carries no size-ratio signal; without this
+            // guard `0 * threshold == 0` would mark every non-empty buffer as
+            // over-provisioned.
             self.messages_since_over = 0;
             self.last_over_seen_at = None;
             return None;
@@ -303,6 +313,8 @@ impl<C: Clock> MemoryPolicy for AdaptiveWatermarkPolicy<C> {
         }
 
         let count_ok = overprovisioned && self.messages_since_over >= self.messages_to_wait;
+        // `last_over_seen_at` was cleared to `None` in the `!overprovisioned`
+        // branch above, so `time_ok` can only be `true` while `overprovisioned`.
         let time_ok = match (self.cooldown, self.last_over_seen_at, now) {
             (Some(cd), Some(t0), Some(t1)) => t1.saturating_sub(t0) >= cd,
             _ => false,
@@ -361,7 +373,15 @@ impl SizeThresholdPolicy {
     /// Default consecutive-small count before firing.
     pub const DEFAULT_MESSAGES_TO_WAIT: u32 = 8;
 
-    pub fn new(grow_above_bytes: usize, shrink_below_bytes: usize, messages_to_wait: u32) -> Self {
+    /// Creates a `SizeThresholdPolicy` that arms after a message strictly larger than
+    /// `grow_above_bytes` (`>`) and reclaims after `messages_to_wait` consecutive
+    /// messages strictly smaller than `shrink_below_bytes` (`<`).
+    #[must_use]
+    pub const fn new(
+        grow_above_bytes: usize,
+        shrink_below_bytes: usize,
+        messages_to_wait: u32,
+    ) -> Self {
         Self {
             grow_above_bytes,
             shrink_below_bytes,

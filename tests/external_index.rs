@@ -14,8 +14,8 @@
 
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    recover_file, DefaultDeframer, DefaultFramer, FrameReceipt, RecoveryEnd, StreamReader,
-    StreamWriter,
+    recover_file, DefaultDeframer, DefaultFramer, FrameReceipt, RecoveryEnd, SliceReader,
+    StreamReader, StreamWriter,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom};
@@ -131,6 +131,7 @@ fn seeking_to_an_indexed_offset_returns_the_exact_payload() {
         writer.flush().unwrap();
     }
 
+    let raw = std::fs::read(&path).unwrap();
     for i in [index.len() - 1, 0, 7, 42, 1, index.len() - 2] {
         let got = read_frame_at_path(&path, index[i].frame_start, DefaultDeframer::new());
         assert_eq!(
@@ -139,6 +140,19 @@ fn seeking_to_an_indexed_offset_returns_the_exact_payload() {
         );
         // And the payload is a real FlatBuffer root, not just matching bytes.
         assert_eq!(flatbuffers::root::<&str>(&got).unwrap(), payloads[i]);
+
+        // Zero-copy SliceReader random access over the borrowed slice at frame_start:
+        let offset = index[i].frame_start as usize;
+        let mut slice_reader = SliceReader::new(&raw[offset..], DefaultDeframer::new())
+            .with_start_offset(index[i].frame_start)
+            .unwrap();
+        let frame = slice_reader.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(frame.payload, &expected[i][..]);
+        assert_eq!(frame.receipt, index[i]);
+        assert_eq!(
+            flatbuffers::root::<&str>(frame.payload).unwrap(),
+            payloads[i]
+        );
     }
 }
 
@@ -221,6 +235,15 @@ fn wire_len_accounts_for_the_checksum_field() {
         ChecksumDeframer::new(Crc32::new()),
     );
     assert_eq!(got, expected[9]);
+
+    let raw = std::fs::read(&path).unwrap();
+    let offset = index[9].frame_start as usize;
+    let mut slice_reader = SliceReader::new(&raw[offset..], ChecksumDeframer::new(Crc32::new()))
+        .with_start_offset(index[9].frame_start)
+        .unwrap();
+    let frame = slice_reader.read_message_with_receipt().unwrap().unwrap();
+    assert_eq!(frame.payload, &expected[9][..]);
+    assert_eq!(frame.receipt, index[9]);
 }
 
 #[test]
@@ -281,11 +304,19 @@ fn with_start_offset_yields_absolute_offsets_when_appending() {
     assert_eq!(index[3].frame_start, after_session_1);
 
     // Every entry — from both sessions — still random-accesses correctly.
+    let raw = std::fs::read(&path).unwrap();
     for (i, receipt) in index.iter().enumerate() {
         assert_eq!(
             read_frame_at_path(&path, receipt.frame_start, DefaultDeframer::new()),
             expected[i]
         );
+        let offset = receipt.frame_start as usize;
+        let mut slice_reader = SliceReader::new(&raw[offset..], DefaultDeframer::new())
+            .with_start_offset(receipt.frame_start)
+            .unwrap();
+        let frame = slice_reader.read_message_with_receipt().unwrap().unwrap();
+        assert_eq!(frame.payload, &expected[i][..]);
+        assert_eq!(frame.receipt, *receipt);
     }
 }
 

@@ -1,8 +1,8 @@
 [package]
 name = "flatstream"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
-rust-version = "1.97.1"
+rust-version = "1.99.0"
 authors = ["Dallas Marlow <dallasmarlow@gmail.com>"]
 description = "High-performance FlatBuffers streaming with data integrity"
 license = "MIT OR Apache-2.0"
@@ -91,19 +91,11 @@ name = "write_path_benchmarks"
 harness = false
 
 [[bench]]
-name = "memory_pressure_benchmark"
+name = "agent_workloads"
 harness = false
 
 [[bench]]
 name = "file_io_pressure_benchmark"
-harness = false
-
-[[bench]]
-name = "long_running_agent_benchmark"
-harness = false
-
-[[bench]]
-name = "sustained_performance_benchmark"
 harness = false
 
 [[bench]]

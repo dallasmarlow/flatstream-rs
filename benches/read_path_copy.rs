@@ -12,21 +12,22 @@
 //! source could reclaim: the copy's share of read time, across frame sizes and
 //! for default and CRC-32 framing.
 //!
-//! # Design: an A/B against a model of the future borrowed source
+//! # Design: an A/B against both the A3 hand-written model and the real E5 `SliceReader`
 //!
 //! The copy lives inside `read_payload` (`src/framing.rs`): a single
 //! `read_exact(&mut buffer[..len])`. It cannot be removed through the `Read`
-//! trait — a borrowed-slice source is a *different* API that hands out
-//! `&source[..]` instead of filling a buffer — so this bench compares the real
-//! read against a hand-written model of that not-yet-built API. Three arms per
-//! (framing, size), all over an identical in-memory wire and reading identical
-//! payload bytes:
+//! trait — a borrowed-slice source is a *different* API (`SliceDeframer` /
+//! `SliceReader`) that hands out `&source[..]` instead of filling a buffer.
+//! Five arms per (framing, size), all over an identical in-memory wire and
+//! reading identical payload bytes:
 //!
 //! | Arm | Does | Copies payload? |
 //! |-----|------|-----------------|
-//! | `read_copy`    | the real `Deframer::read_and_deframe` into a reused buffer | **yes** — the memcpy under test |
-//! | `borrow_slice` | identical header parse + (CRC verify), then borrows `&wire[..]` | no |
-//! | `memcpy_only`  | cross-check: raw `copy_from_slice` of the payload bytes only | yes |
+//! | `read_copy`     | the real `Deframer::read_and_deframe` into a reused buffer | **yes** — the memcpy under test |
+//! | `borrow_slice`  | A3 hand-written model: header parse + (CRC verify), then borrows `&wire[..]` | no |
+//! | `deframe_slice` | E5 real `SliceDeframer::deframe_slice` loop | no |
+//! | `slice_reader`  | E5 real `SliceReader::process_all` loop (with offset accounting + fail-stop) | no |
+//! | `memcpy_only`   | cross-check: raw `copy_from_slice` of the payload bytes only | yes |
 //!
 //! The copy's per-frame cost is `read_copy − borrow_slice`; its fraction of read
 //! time is `(read_copy − borrow_slice) / read_copy`. The `borrow_slice` arm does
@@ -66,7 +67,7 @@ use criterion::{
 use flatstream::checksum::Checksum;
 use flatstream::{
     ChecksumDeframer, ChecksumFramer, Crc32, DefaultDeframer, DefaultFramer, Deframer, Framer,
-    NoChecksum,
+    NoChecksum, SliceDeframer, SliceReader,
 };
 
 /// Payload sizes: 64 B (single terminal line), 4 KiB (screen repaint — the
@@ -125,7 +126,7 @@ fn bench_framing<F, D, C>(
     checksum: C,
 ) where
     F: Framer,
-    D: Deframer,
+    D: Deframer + SliceDeframer + Copy,
     C: Checksum + Copy,
 {
     // Header width on the wire: 4-byte length prefix plus the checksum field.
@@ -156,7 +157,7 @@ fn bench_framing<F, D, C>(
             });
         });
 
-        // --- borrow_slice: model of the future borrowed-slice/mmap source. Same
+        // --- borrow_slice: A3 hand-written model of borrowed-slice parsing. Same
         // header parse and (for CRC-32) the same payload-covering verify, but the
         // payload is handed out as a borrow of the wire — no copy into a buffer.
         group.bench_function(id("borrow_slice"), |b| {
@@ -173,6 +174,38 @@ fn bench_framing<F, D, C>(
                     pos += header_len + len;
                     n += 1;
                 }
+                black_box(n)
+            });
+        });
+
+        // --- deframe_slice: the real E5 `SliceDeframer::deframe_slice` loop.
+        group.bench_function(id("deframe_slice"), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut pos = 0usize;
+                let mut n = 0usize;
+                while let Some(range) = deframer.deframe_slice(wire, &mut pos).unwrap() {
+                    black_box(&wire[range]);
+                    n += 1;
+                }
+                black_box(n)
+            });
+        });
+
+        // --- slice_reader: the real E5 `SliceReader::process_all` loop (including
+        // stream-offset accounting, fail-stop checks, and bounds checks).
+        group.bench_function(id("slice_reader"), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut reader = SliceReader::new(wire, deframer);
+                let mut n = 0usize;
+                reader
+                    .process_all(|payload| {
+                        black_box(payload);
+                        n += 1;
+                        Ok(())
+                    })
+                    .unwrap();
                 black_box(n)
             });
         });
@@ -221,5 +254,207 @@ fn read_path_copy(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, read_path_copy);
+/// Prototype `BufRead` header/EOF probe: uses `BufRead::fill_buf()` to check
+/// for clean EOF and parse the entire `header_len`-byte frame header in a
+/// single buffer slice when available, avoiding the two-call
+/// `read_exact(&mut header[..1])` + `read_exact(&mut header[1..])` split, while
+/// still reading the payload into `buffer` via `read_exact`.
+#[inline]
+fn prototype_bufread_header_probe<R: std::io::BufRead, C: Checksum>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    checksum: &C,
+) -> flatstream::Result<Option<usize>> {
+    let header_len = 4 + C::SIZE;
+    let buf = reader.fill_buf()?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+
+    let (len, expected) = if buf.len() >= header_len {
+        let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        let expected = checksum.read_bytes(&buf[4..header_len]);
+        reader.consume(header_len);
+        (len, expected)
+    } else {
+        let mut hdr = [0u8; 12];
+        reader.read_exact(&mut hdr[..header_len])?;
+        let len = u32::from_le_bytes(hdr[..4].try_into().unwrap()) as usize;
+        let expected = checksum.read_bytes(&hdr[4..header_len]);
+        (len, expected)
+    };
+
+    if len > flatstream::DEFAULT_MAX_FRAME_LEN {
+        return Err(flatstream::Error::invalid_frame_with(
+            "frame exceeds limit",
+            Some(len),
+            None,
+            Some(flatstream::DEFAULT_MAX_FRAME_LEN),
+        ));
+    }
+    if buffer.len() < len {
+        buffer.resize(len, 0);
+    }
+    reader.read_exact(&mut buffer[..len])?;
+    checksum.verify(expected, &buffer[..len])?;
+    Ok(Some(len))
+}
+
+/// Prototype `BufRead` full-frame probe: when the entire frame (header +
+/// payload) is already contiguous in `BufRead::fill_buf()`, parses the header
+/// and copies the payload directly out of the `BufRead` buffer with one
+/// `consume(header_len + len)`, falling back to `prototype_bufread_header_probe`
+/// when a frame straddles the 8 KiB `BufReader` chunk boundary.
+#[inline]
+fn prototype_bufread_full_probe<R: std::io::BufRead, C: Checksum>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    checksum: &C,
+) -> flatstream::Result<Option<usize>> {
+    let header_len = 4 + C::SIZE;
+    let buf = reader.fill_buf()?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf.len() >= header_len {
+        let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        if len > flatstream::DEFAULT_MAX_FRAME_LEN {
+            return Err(flatstream::Error::invalid_frame_with(
+                "frame exceeds limit",
+                Some(len),
+                None,
+                Some(flatstream::DEFAULT_MAX_FRAME_LEN),
+            ));
+        }
+        let total = header_len + len;
+        if buf.len() >= total {
+            let expected = checksum.read_bytes(&buf[4..header_len]);
+            let payload = &buf[header_len..total];
+            checksum.verify(expected, payload)?;
+            if buffer.len() < len {
+                buffer.resize(len, 0);
+            }
+            buffer[..len].copy_from_slice(payload);
+            reader.consume(total);
+            return Ok(Some(len));
+        }
+    }
+    prototype_bufread_header_probe(reader, buffer, checksum)
+}
+
+fn bench_bufread_arm(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: BenchmarkId,
+    wire: &[u8],
+    size: usize,
+    frames: usize,
+    mut step: impl FnMut(&mut std::io::BufReader<std::io::Cursor<&[u8]>>, &mut Vec<u8>) -> Option<usize>,
+) {
+    let mut buffer = vec![0u8; size];
+    group.bench_function(id, |b| {
+        b.iter(|| {
+            let mut src = std::io::BufReader::new(std::io::Cursor::new(black_box(wire)));
+            let mut n = 0usize;
+            while let Some(len) = step(&mut src, &mut buffer) {
+                black_box(&buffer[..len]);
+                n += 1;
+            }
+            assert_eq!(n, frames);
+            black_box(n)
+        });
+    });
+}
+
+fn bench_bufread_probe_scheme<F, D, C>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    framing: &str,
+    framer: F,
+    deframer: D,
+    checksum: C,
+) where
+    F: Framer,
+    D: Deframer + SliceDeframer + Copy,
+    C: Checksum + Copy,
+{
+    for size in [64usize, 4096] {
+        let frames = frame_count(size);
+        let payload = payload_bytes(size);
+        let wire = build_wire(&framer, &payload, frames);
+        group.throughput(Throughput::Elements(frames as u64));
+        let id = |arm: &str| BenchmarkId::new(arm, format!("{framing}/{size}B"));
+
+        // 1. Shipped two-call probe (`read_exact(&mut header[..1])` + `read_exact(&mut header[1..])`)
+        // over `BufReader<Cursor<&[u8]>>`.
+        bench_bufread_arm(
+            group,
+            id("read_two_call_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| deframer.read_and_deframe(src, buf).unwrap(),
+        );
+
+        // 2. Prototype `BufRead::fill_buf()` header/EOF probe + `read_exact` payload
+        // over `BufReader<Cursor<&[u8]>>`.
+        bench_bufread_arm(
+            group,
+            id("bufread_header_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| prototype_bufread_header_probe(src, buf, &checksum).unwrap(),
+        );
+
+        // 3. Prototype `BufRead::fill_buf()` full-frame probe over `BufReader<Cursor<&[u8]>>`.
+        bench_bufread_arm(
+            group,
+            id("bufread_full_probe"),
+            &wire,
+            size,
+            frames,
+            |src, buf| prototype_bufread_full_probe(src, buf, &checksum).unwrap(),
+        );
+
+        // 4. Shipped `SliceReader` over `&wire[..]` (zero-copy borrowed slice reference).
+        group.bench_function(id("slice_reader"), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut reader = SliceReader::new(wire, deframer);
+                let mut n = 0usize;
+                reader
+                    .process_all(|payload| {
+                        black_box(payload);
+                        n += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(n, frames);
+                black_box(n)
+            });
+        });
+    }
+}
+
+fn bufread_eof_probe(c: &mut Criterion) {
+    let mut group = c.benchmark_group("A8 BufRead EOF Probe");
+
+    bench_bufread_probe_scheme(
+        &mut group,
+        "default",
+        DefaultFramer,
+        DefaultDeframer::new(),
+        NoChecksum::new(),
+    );
+    bench_bufread_probe_scheme(
+        &mut group,
+        "crc32",
+        ChecksumFramer::new(Crc32::new()),
+        ChecksumDeframer::new(Crc32::new()),
+        Crc32::new(),
+    );
+
+    group.finish();
+}
+
+criterion_group!(benches, read_path_copy, bufread_eof_probe);
 criterion_main!(benches);

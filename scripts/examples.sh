@@ -3,7 +3,8 @@
 #
 # Why this exists: the examples are executable claims about the library's real
 # behavior and wire format — they assert their own expected values (exact alert
-# counts, measured per-frame overhead, corruption detection, index contiguity),
+# counts, measured per-frame overhead, corruption detection, index contiguity,
+# crash-safe manifest updates and recovery),
 # so running the non-mutating examples is a cheap end-to-end proof that the
 # docs' mental model matches the bytes. Run after API changes and before
 # tagging; it has caught wrong assumptions before. `scripts/gate.sh` calls this.

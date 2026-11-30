@@ -1,14 +1,16 @@
 # Wire Format Specification: flatstream-rs
 
-**Status:** Implemented / Verified (v0.2.8)
+**Status:** Implemented / Verified (v0.2.9)
 **Author:** Dallas Marlow
-**Updated:** 2026-07-24
+**Updated:** 2026-11-10
 
 > **Unchanged since v0.2.7.** v0.2.8 added frame receipts and moved framing to a
-> single `write_vectored` call, but neither alters a byte of the layout below —
-> the wire-format corpus tests pin this, and the vectored path is asserted
-> byte-identical to the two-call form it replaced. Consumers reading this spec
-> against a v0.2.7 stream need change nothing.
+> single `write_vectored` call, and v0.2.9 added the borrowed-slice reader
+> (`SliceReader`) and the out-of-band sibling `MANIFEST` contract (`docs/DESIGN_v2_9.md`),
+> but neither release alters a byte of the frame layout below — the wire-format
+> corpus tests pin this, and the vectored path is asserted byte-identical to the
+> two-call form it replaced. Consumers reading this spec against a v0.2.7 or
+> v0.2.8 stream need change nothing.
 
 ## 1. Overview
 
@@ -59,12 +61,24 @@ Known-answer vectors (input = ASCII `"123456789"`; use these to validate a forei
 | CRC-32/ISO-HDLC | `0xCBF43926` |
 | XXH3-64 | `0x72DCB18B67A17DFF` |
 
+When an application persists framing metadata in an out-of-band `MANIFEST` (`flatstream::ChecksumAlgoId`, re-exported at `flatstream::manifest::ChecksumAlgoId`; `docs/DESIGN_v2_9.md` §3), the canonical 1-byte algorithm identifiers and required `checksum_width` values are:
+
+| `checksum_algo_id` | Variant | `checksum_width` (bytes) |
+|---|---|---|
+| `0` | `ChecksumAlgoId::None` | `0` |
+| `1` | `ChecksumAlgoId::XxHash64` | `8` |
+| `2` | `ChecksumAlgoId::Crc32` | `4` |
+| `3` | `ChecksumAlgoId::Crc16` | `2` |
+| `4..=127` | Reserved (rejected) | — |
+| `128..=255` | `ChecksumAlgoId::Custom(u8)` | `0..=8` |
+
 Notes:
 - **The CRC-32 is ISO-HDLC, not CRC-32C/Castagnoli** (Castagnoli's KAT is `0xE3069283`). A previous revision of this document misnamed the algorithm and its reference reader used the Castagnoli table — a reader built from that revision cannot validate these streams. The KAT table above is normative and is pinned by `known_answer_vectors` in `src/checksum.rs`.
 - In the Rust implementation, the concrete algorithms are `Crc16` (XMODEM), `Crc32` (ISO-HDLC via `crc32fast`), and `XxHash64` (XXH3-64). Values are cast to `u64` internally but written with their exact on-wire width (2/4/8 bytes, little-endian).
 - Custom Rust `Checksum` implementations may declare any exact width from 0
-  through 8 bytes. Additional algorithms (CRC-32C, for example) are new
-  out-of-band strategies, never redefinitions of an existing algorithm.
+  through 8 bytes and must explicitly report a `ChecksumAlgoId::Custom(128..=255)`
+  identifier via `Checksum::algo_id`. Additional algorithms (CRC-32C, for example)
+  are new out-of-band strategies, never redefinitions of an existing algorithm.
 
 ## 6. Reader State Machine (Informative)
 
@@ -122,7 +136,8 @@ using a `RetrySafeDeframer`.
 - The checksum algorithm is not self-describing; implementations must be initialized with the agreed algorithm before reading.
 - No core preamble is planned. Persistent applications must version their
   framing/checksum/schema composition out of band and reject unknown
-  application format generations before reading frames.
+  application format generations before reading frames (see `flatstream::manifest`
+  and `docs/DESIGN_v2_9.md` §3 for the built-in `MANIFEST` v1 contract).
 - Frames are concatenated with no separators. Clean EOF may only occur between frames.
 - Implementations should enforce a maximum payload size before allocation to avoid resource exhaustion.
 

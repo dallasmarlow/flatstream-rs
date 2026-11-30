@@ -3,8 +3,8 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use flatbuffers::FlatBufferBuilder;
 use flatstream::{
-    read_frame_at, ChecksumDeframer, ChecksumFramer, Crc32, Deframer, Result, StreamReader,
-    StreamWriter,
+    read_frame_at, ChecksumDeframer, ChecksumFramer, Crc32, Deframer, Result, SliceDeframer,
+    SliceReader, StreamReader, StreamWriter,
 };
 use std::cell::Cell;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -237,6 +237,36 @@ fn forward_position_tracking(c: &mut Criterion) {
                 counted_position.set(0);
                 let mut frames = 0usize;
                 counted
+                    .process_all(|payload| {
+                        black_box(payload);
+                        frames += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                black_box(frames)
+            });
+        });
+
+        let slice_deframer = ChecksumDeframer::new(Crc32::new());
+        group.bench_function(BenchmarkId::new("slice_deframer_loop", size), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut pos = 0usize;
+                let mut frames = 0usize;
+                while let Some(range) = slice_deframer.deframe_slice(wire, &mut pos).unwrap() {
+                    black_box(&wire[range]);
+                    frames += 1;
+                }
+                black_box(frames)
+            });
+        });
+
+        group.bench_function(BenchmarkId::new("slice_reader_counted", size), |b| {
+            b.iter(|| {
+                let wire = black_box(&wire[..]);
+                let mut reader = SliceReader::new(wire, ChecksumDeframer::new(Crc32::new()));
+                let mut frames = 0usize;
+                reader
                     .process_all(|payload| {
                         black_box(payload);
                         frames += 1;

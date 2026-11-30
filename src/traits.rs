@@ -1,4 +1,8 @@
-//! Core traits for the flatstream library.
+//! Payload serialization ([`StreamSerialize`]) and zero-copy root access ([`StreamDeserialize`]) traits.
+//!
+//! Scope: payload-only FlatBuffers construction and root borrowing; wire framing,
+//! checksums, and stream I/O live in [`framing`](crate::framing),
+//! [`writer`](crate::writer), and [`reader`](crate::reader).
 
 use crate::error::Result;
 use flatbuffers::FlatBufferBuilder;

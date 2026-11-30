@@ -1,0 +1,74 @@
+# libFuzzer dictionary for flatstream deframer and validator fuzz targets.
+# Usage: cargo fuzz run <target> -- -dict=fuzz/dictionary.dict
+
+# --- Boundary length prefixes (u32 little-endian) ----------------------------
+# 0 bytes (empty payload)
+len_0="\x00\x00\x00\x00"
+# 1 byte (shorter than 4-byte FlatBuffers root offset)
+len_1="\x01\x00\x00\x00"
+# 4 bytes (exact width of FlatBuffers uoffset_t root pointer)
+len_4="\x04\x00\x00\x00"
+# 8 bytes (minimum root + soffset header)
+len_8="\x08\x00\x00\x00"
+# 12 bytes (minimal valid empty FlatBuffers table)
+len_12="\x0c\x00\x00\x00"
+# 28 bytes (small FlatBuffers message)
+len_28="\x1c\x00\x00\x00"
+# 64 bytes (5-channel f64 telemetry frame)
+len_64="\x40\x00\x00\x00"
+# 16 MiB (0x01000000 — fuzz target MAX_FRAME_LEN boundary)
+len_16mib="\x00\x00\x00\x01"
+# 16 MiB + 1 (0x01000001 — immediately exceeds fuzz target MAX_FRAME_LEN)
+len_16mib_plus_1="\x01\x00\x00\x01"
+# DEFAULT_MAX_FRAME_LEN (0x7FFFFFFF = 2 GiB - 1, FlatBuffers architectural max)
+len_default_max="\xff\xff\xff\x7f"
+# DEFAULT_MAX_FRAME_LEN + 1 (0x80000000)
+len_default_max_plus_1="\x00\x00\x00\x80"
+# u32::MAX (0xFFFFFFFF)
+len_u32_max="\xff\xff\xff\xff"
+
+# --- Known checksum bytes (little-endian) ------------------------------------
+# CRC-16/XMODEM for "", "abc", and "123456789" (0x31C3)
+crc16_empty="\x00\x00"
+crc16_abc="\xd6\x9d"
+crc16_kat="\xc3\x31"
+
+# CRC-32/ISO-HDLC for "", "abc", and "123456789" (0xCBF43926)
+crc32_empty="\x00\x00\x00\x00"
+crc32_abc="\xc2\x41\x24\x35"
+crc32_kat="\x26\x39\xf4\xcb"
+
+# XXH3-64 for "", "abc", and "123456789" (0x72DCB18B67A17DFF)
+xxh64_empty="\xc2\x94\xd3\x38\x05\x80\x06\x2d"
+xxh64_abc="\x50\x39\x2f\x89\x94\x5f\xaf\x78"
+xxh64_kat="\xff\x7d\xa1\x67\x8b\xb1\xdc\x72"
+
+# --- Complete known-valid minimal frames -------------------------------------
+# DefaultFramer empty frame (len = 0)
+frame_default_empty="\x00\x00\x00\x00"
+# DefaultFramer "abc" frame (len = 3, payload = "abc")
+frame_default_abc="\x03\x00\x00\x00abc"
+# Crc16 "abc" frame
+frame_crc16_abc="\x03\x00\x00\x00\xd6\x9dabc"
+# Crc32 "abc" frame
+frame_crc32_abc="\x03\x00\x00\x00\xc2\x41\x24\x35abc"
+# XxHash64 "abc" frame
+frame_xxh64_abc="\x03\x00\x00\x00\x50\x39\x2f\x89\x94\x5f\xaf\x78abc"
+
+# --- FlatBuffers root and vtable patterns ------------------------------------
+# Minimal valid empty FlatBuffers table (12 bytes: root=8, vtable=[4,4] at 4, soffset=4 at 8)
+fb_empty_table="\x08\x00\x00\x00\x04\x00\x04\x00\x04\x00\x00\x00"
+# Framed valid empty table with DefaultFramer
+frame_default_empty_table="\x0c\x00\x00\x00\x08\x00\x00\x00\x04\x00\x04\x00\x04\x00\x00\x00"
+# vtable header: vtable_len=6, object_len=8, field0_offset=4
+fb_one_field_vtable="\x06\x00\x08\x00\x04\x00"
+# vtable header: vtable_len=8, object_len=12, field0=4, field1=8
+fb_two_field_vtable="\x08\x00\x0c\x00\x04\x00\x08\x00"
+# Aligned root offsets
+fb_root_4="\x04\x00\x00\x00"
+fb_root_8="\x08\x00\x00\x00"
+fb_root_12="\x0c\x00\x00\x00"
+# Unaligned root offset (triggers TableRootValidator failure)
+fb_unaligned_root="\x05\x00\x00\x00"
+# Zero soffset after root=4 (triggers invalid vtable offset)
+fb_zero_soffset="\x04\x00\x00\x00\x00\x00\x00\x00"
