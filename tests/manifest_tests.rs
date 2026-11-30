@@ -35,7 +35,7 @@ fn domain_crc32(data: &[u8]) -> u32 {
     let mut buf = Vec::with_capacity(MANIFEST_CRC_DOMAIN.len() + data.len());
     buf.extend_from_slice(MANIFEST_CRC_DOMAIN);
     buf.extend_from_slice(data);
-    compute_slice_digest(&buf) as u32
+    compute_slice_digest(&buf).crc32()
 }
 
 fn resign_manifest_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -326,7 +326,7 @@ fn digest_writer_rolling_hash_vectored_partial_writes_and_durable_stacking() {
     assert_eq!(sink.scalar_calls, 0, "must not degrade to scalar writes");
     assert_eq!(sink.vectored_calls, 2, "one writev call per frame");
     assert_eq!(digest.byte_len(), sink.buf.len() as u64);
-    assert_eq!(digest.content_hash(), compute_slice_digest(&sink.buf));
+    assert_eq!(digest, compute_slice_digest(&sink.buf));
 
     // 2. Partial vectored writes across IoSlice boundaries hash exact accepted bytes.
     struct PartialVectoringSink {
@@ -384,10 +384,7 @@ fn digest_writer_rolling_hash_vectored_partial_writes_and_durable_stacking() {
     let (partial_sink, partial_digest) = dw.into_parts();
     assert_eq!(partial_sink.buf, b"header-payload-across-boundaries");
     assert_eq!(partial_digest.byte_len(), total_expected as u64);
-    assert_eq!(
-        partial_digest.content_hash(),
-        compute_slice_digest(&partial_sink.buf)
-    );
+    assert_eq!(partial_digest, compute_slice_digest(&partial_sink.buf));
 
     // 3. Both BufWriter<DigestWriter<File>> and DigestWriter<BufWriter<File>>
     // forward Durable::{sync_data, sync_all} and yield identical file digests.
@@ -417,18 +414,16 @@ fn digest_writer_rolling_hash_vectored_partial_writes_and_durable_stacking() {
     };
 
     assert_eq!(digest_a, digest_b);
-    assert_eq!(
-        compute_file_digest(&path_a).unwrap(),
-        (digest_a.byte_len(), digest_a.content_hash())
-    );
-    assert_eq!(
-        compute_file_digest(&path_b).unwrap(),
-        (digest_b.byte_len(), digest_b.content_hash())
-    );
+    assert_eq!(compute_file_digest(&path_a).unwrap(), digest_a);
+    assert_eq!(compute_file_digest(&path_b).unwrap(), digest_b);
 
-    // External caller resuming an Active segment via `SegmentDigest::from_parts` + `crc32()`.
-    let resumed_seed = SegmentDigest::from_parts(digest_a.byte_len(), digest_a.crc32());
+    // External caller resuming an Active segment via `compute_file_digest` -> `DigestWriter::with_digest`.
+    let resumed_seed = compute_file_digest(&path_a).unwrap();
     assert_eq!(resumed_seed, digest_a);
+    assert_eq!(
+        SegmentDigest::from_parts(digest_a.byte_len(), digest_a.crc32()),
+        digest_a
+    );
     let f_append = OpenOptions::new().append(true).open(&path_a).unwrap();
     let mut resumed_writer = StreamWriter::new(
         DigestWriter::with_digest(BufWriter::new(f_append), resumed_seed),
@@ -437,10 +432,7 @@ fn digest_writer_rolling_hash_vectored_partial_writes_and_durable_stacking() {
     resumed_writer.write(&"gamma").unwrap();
     resumed_writer.sync_all().unwrap();
     let resumed_digest = resumed_writer.into_inner().into_parts().1;
-    assert_eq!(
-        compute_file_digest(&path_a).unwrap(),
-        (resumed_digest.byte_len(), resumed_digest.content_hash())
-    );
+    assert_eq!(compute_file_digest(&path_a).unwrap(), resumed_digest);
     assert_eq!(resumed_digest.crc32() as u64, resumed_digest.content_hash());
 }
 
@@ -644,10 +636,11 @@ fn end_to_end_integration_with_digest_seal_optional_hash_and_single_pass_recover
         seg2_receipts.push(receipt);
         seg2_final_len = writer.sync_all().unwrap();
     }
-    let (_, seg2_full_hash) = compute_file_digest(&seg2_path).unwrap();
+    let seg2_digest = compute_file_digest(&seg2_path).unwrap();
+    assert_eq!(seg2_digest.byte_len(), seg2_final_len);
     {
         let seg2 = reopened
-            .seal_segment(2, seg2_final_len, Some(seg2_full_hash))
+            .seal_segment(2, seg2_digest.byte_len(), Some(seg2_digest.content_hash()))
             .unwrap();
         seg2.sequence_range = Some(SequenceRange::new(5, 7).unwrap());
         seg2.frame_count = Some(3);

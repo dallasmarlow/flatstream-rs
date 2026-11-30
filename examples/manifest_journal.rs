@@ -117,10 +117,7 @@ where
     manifest.write_to_dir(&dir)?;
 
     // Cross-check rolling write-time digest against cold offline file verification.
-    assert_eq!(
-        (seg0_digest.byte_len(), seg0_digest.content_hash()),
-        compute_file_digest(&seg0_path)?
-    );
+    assert_eq!(seg0_digest, compute_file_digest(&seg0_path)?);
 
     let seg1_digest = {
         let mut writer = StreamWriter::new(DigestWriter::new(BufWriter::new(seg1_file)), &framer);

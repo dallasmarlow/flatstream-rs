@@ -163,6 +163,11 @@ where
             }
         };
 
+        if reader.count == frame_start {
+            return Err(Error::invalid_frame(
+                "deframer returned a frame without consuming any bytes",
+            ));
+        }
         if payload_len > scratch.len() {
             return Err(Error::invalid_frame(
                 "deframer returned a payload length beyond its scratch buffer",
@@ -497,7 +502,43 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::InvalidFrame { .. }));
 
-        // 3. `CountingReader` u64 overflow surfaces `ErrorKind::Io(InvalidData)`
+        // 3. Buggy custom deframer returning `Ok(Some(0))` without consuming any
+        //    bytes fails loudly with `InvalidFrame` before invoking `on_frame`
+        //    rather than looping forever (matching `SliceReader`).
+        struct ZeroProgressDeframer;
+        impl Deframer for ZeroProgressDeframer {
+            fn read_and_deframe<R: Read>(
+                &self,
+                _reader: &mut R,
+                _buffer: &mut Vec<u8>,
+            ) -> Result<Option<usize>> {
+                Ok(Some(0))
+            }
+
+            fn read_after_length<R: Read>(
+                &self,
+                _reader: &mut R,
+                _buffer: &mut Vec<u8>,
+                _payload_len: usize,
+            ) -> Result<Option<usize>> {
+                unreachable!()
+            }
+        }
+        let mut visited = 0usize;
+        let zero_err = recover_with(
+            Cursor::new(&wire),
+            ZeroProgressDeframer,
+            &mut scratch,
+            |_| {
+                visited += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(zero_err.kind(), ErrorKind::InvalidFrame { .. }));
+        assert_eq!(visited, 0);
+
+        // 4. `CountingReader` u64 overflow surfaces `ErrorKind::Io(InvalidData)`
         //    rather than wrapping `last_good_offset`.
         struct DummyZeroReader;
         impl Read for DummyZeroReader {

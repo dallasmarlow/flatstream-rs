@@ -7,8 +7,9 @@
 //! recovery live in [`writer`](crate::writer), [`reader`](crate::reader), and
 //! [`recover`](mod@crate::recover).
 
-use crate::checksum::Checksum;
+use crate::checksum::{Checksum, ChecksumAlgoId};
 use crate::error::{Error, Result};
+use crate::manifest::{FramingProfile, HasFramingProfile, FRAMING_GENERATION_V2};
 use crate::validation::Validator;
 use std::io::{IoSlice, Read, Write};
 use std::ops::Range;
@@ -180,7 +181,7 @@ impl Framer for DefaultFramer {
 // checksum-width assertion is always evaluated.
 #[derive(Debug, Clone, Copy)]
 pub struct ChecksumFramer<C: Checksum> {
-    pub(crate) checksum_alg: C,
+    checksum_alg: C,
 }
 
 impl<C: Checksum> ChecksumFramer<C> {
@@ -574,7 +575,7 @@ impl RetrySafeDeframer for DefaultDeframer {}
 // real default bound and the const checksum-width assertion.
 #[derive(Debug, Clone, Copy)]
 pub struct ChecksumDeframer<C: Checksum> {
-    pub(crate) checksum_alg: C,
+    checksum_alg: C,
     max_frame_len: usize,
 }
 
@@ -682,7 +683,7 @@ impl<C: Checksum> RetrySafeDeframer for ChecksumDeframer<C> {}
 /// Failure semantics: Returns `ErrorKind::InvalidFrame` with context (payload len/limit) when exceeded.
 #[derive(Debug, Clone, Copy)]
 pub struct BoundedFramer<F: Framer> {
-    pub(crate) inner: F,
+    inner: F,
     max_len: usize,
 }
 
@@ -713,7 +714,7 @@ impl<F: Framer> Framer for BoundedFramer<F> {
 /// A composable adapter that adds validation to any `Framer`.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidatingFramer<F: Framer, V: Validator> {
-    pub(crate) inner: F,
+    inner: F,
     validator: V,
 }
 
@@ -738,7 +739,7 @@ impl<F: Framer, V: Validator> Framer for ValidatingFramer<F, V> {
 /// A composable adapter that adds validation to any `Deframer` or [`SliceDeframer`].
 #[derive(Debug, Clone, Copy)]
 pub struct ValidatingDeframer<D, V: Validator> {
-    pub(crate) inner: D,
+    inner: D,
     validator: V,
 }
 
@@ -823,7 +824,7 @@ impl<D: RetrySafeDeframer, V: Validator> RetrySafeDeframer for ValidatingDeframe
 // (a fn pointer is all three; a capturing closure usually is not).
 #[derive(Debug, Clone, Copy)]
 pub struct ObserverFramer<F: Framer, C: Fn(&[u8])> {
-    pub(crate) inner: F,
+    inner: F,
     callback: C,
 }
 
@@ -848,7 +849,7 @@ impl<F: Framer, C: Fn(&[u8])> Framer for ObserverFramer<F, C> {
 // Same conditional derives as `ObserverFramer`: usable with fn-pointer callbacks.
 #[derive(Debug, Clone, Copy)]
 pub struct ObserverDeframer<D, C: Fn(&[u8])> {
-    pub(crate) inner: D,
+    inner: D,
     callback: C,
 }
 
@@ -916,6 +917,60 @@ impl<D: SliceDeframer, C: Fn(&[u8])> SliceDeframer for ObserverDeframer<D, C> {
 }
 
 impl<D: RetrySafeDeframer, C: Fn(&[u8])> RetrySafeDeframer for ObserverDeframer<D, C> {}
+
+//--- Framing Profile Implementations ---
+
+impl HasFramingProfile for DefaultFramer {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
+    }
+}
+
+impl HasFramingProfile for DefaultDeframer {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
+    }
+}
+
+impl<C: Checksum> HasFramingProfile for ChecksumFramer<C> {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(
+            FRAMING_GENERATION_V2,
+            self.checksum_alg.algo_id(),
+            C::SIZE as u8,
+        )
+    }
+}
+
+impl<C: Checksum> HasFramingProfile for ChecksumDeframer<C> {
+    fn framing_profile(&self) -> FramingProfile {
+        FramingProfile::new(
+            FRAMING_GENERATION_V2,
+            self.checksum_alg.algo_id(),
+            C::SIZE as u8,
+        )
+    }
+}
+
+macro_rules! delegate_framing_profile {
+    ($($ty:ty where [$($bounds:tt)*]),* $(,)?) => {
+        $(
+            impl<$($bounds)*> HasFramingProfile for $ty {
+                fn framing_profile(&self) -> FramingProfile {
+                    self.inner.framing_profile()
+                }
+            }
+        )*
+    };
+}
+
+delegate_framing_profile!(
+    BoundedFramer<F> where [F: Framer + HasFramingProfile],
+    ValidatingFramer<F, V> where [F: Framer + HasFramingProfile, V: Validator],
+    ValidatingDeframer<D, V> where [D: HasFramingProfile, V: Validator],
+    ObserverFramer<F, C> where [F: Framer + HasFramingProfile, C: Fn(&[u8])],
+    ObserverDeframer<D, C> where [D: HasFramingProfile, C: Fn(&[u8])],
+);
 
 //--- Fluent Extension Traits ---
 

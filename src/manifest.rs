@@ -39,17 +39,12 @@
 //!    and storage-budget reclamation), and recover/verify tracked segments in a
 //!    single pass via [`SegmentEntry::recover_segment_file_with`].
 
-use crate::checksum::Checksum;
 pub use crate::checksum::ChecksumAlgoId;
 use crate::durability::Durable;
 use crate::error::{Error, ErrorKind, Result};
-use crate::framing::{
-    BoundedFramer, ChecksumDeframer, ChecksumFramer, DefaultDeframer, DefaultFramer, Deframer,
-    Framer, ObserverDeframer, ObserverFramer, ValidatingDeframer, ValidatingFramer,
-};
+use crate::framing::Deframer;
 use crate::reader::ReadFrame;
 use crate::recover::{recover_with, RecoveryEnd, RecoveryReport};
-use crate::validation::Validator;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, IoSlice, Read, Write};
@@ -407,15 +402,15 @@ impl<W: Durable> Durable for DigestWriter<W> {
     }
 }
 
-/// Computes the whole-slice CRC-32/ISO-HDLC integrity digest for offline or
-/// in-memory verification of a sealed segment.
+/// Computes the whole-slice [`SegmentDigest`] (`byte_len`, `crc32`, and
+/// `content_hash`) for offline or in-memory verification of a sealed segment.
 ///
 /// For live segment rotation, prefer [`DigestWriter`] + [`Manifest::seal_segment`]
 /// so sealing never re-reads segment bytes.
 #[inline]
 #[must_use]
-pub fn compute_slice_digest(bytes: &[u8]) -> u64 {
-    u64::from(crc32_iso_hdlc_update(0, bytes))
+pub fn compute_slice_digest(bytes: &[u8]) -> SegmentDigest {
+    SegmentDigest::from_parts(bytes.len() as u64, crc32_iso_hdlc_update(0, bytes))
 }
 
 struct Crc32Reader<R> {
@@ -436,7 +431,7 @@ impl<R: Read> Crc32Reader<R> {
         }
     }
 
-    fn finish_to_eof(mut self) -> Result<(u64, u64)> {
+    fn finish_to_eof(mut self) -> Result<SegmentDigest> {
         let mut buf = [0u8; IO_BUF_BYTES];
         loop {
             match self.read(&mut buf) {
@@ -449,7 +444,7 @@ impl<R: Read> Crc32Reader<R> {
         if self.overflowed {
             return Err(Error::invalid_frame("segment file length overflows u64"));
         }
-        Ok((self.bytes_read, u64::from(self.crc)))
+        Ok(SegmentDigest::from_parts(self.bytes_read, self.crc))
     }
 }
 
@@ -465,32 +460,36 @@ impl<R: Read> Read for Crc32Reader<R> {
     }
 }
 
-/// Streams a cold file on disk through a 64 KiB stack buffer and returns
-/// `(byte_len, content_hash)` for offline verification, import, or repair tools.
+/// Streams a cold file on disk through a 64 KiB stack buffer and returns its
+/// [`SegmentDigest`] (`byte_len`, `crc32`, and `content_hash`) for offline
+/// verification, reopen digest seeding ([`DigestWriter::with_digest`]), import,
+/// or repair tools.
 ///
 /// Do **not** call this on the hot segment-rotation path: wrap the active
 /// segment sink in [`DigestWriter`] and pass its [`SegmentDigest`] to
 /// [`Manifest::seal_segment`] so rotation performs zero disk reads.
-pub fn compute_file_digest(path: &Path) -> Result<(u64, u64)> {
+pub fn compute_file_digest(path: &Path) -> Result<SegmentDigest> {
     Crc32Reader::new(File::open(path)?).finish_to_eof()
 }
 
 fn verify_sealed_digest(
     expected_len: u64,
     expected_hash: u64,
-    actual_len: u64,
-    actual_hash: u64,
+    actual: SegmentDigest,
 ) -> Result<()> {
-    if actual_len != expected_len {
+    if actual.byte_len() != expected_len {
         return Err(Error::invalid_frame_with(
             "sealed segment byte length does not match manifest",
-            usize::try_from(actual_len).ok(),
+            usize::try_from(actual.byte_len()).ok(),
             None,
             usize::try_from(expected_len).ok(),
         ));
     }
-    if actual_hash != expected_hash {
-        return Err(Error::checksum_mismatch(expected_hash, actual_hash));
+    if actual.content_hash() != expected_hash {
+        return Err(Error::checksum_mismatch(
+            expected_hash,
+            actual.content_hash(),
+        ));
     }
     Ok(())
 }
@@ -598,58 +597,6 @@ impl<T: HasFramingProfile + ?Sized> HasFramingProfile for &T {
         (**self).framing_profile()
     }
 }
-
-impl HasFramingProfile for DefaultFramer {
-    fn framing_profile(&self) -> FramingProfile {
-        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
-    }
-}
-
-impl HasFramingProfile for DefaultDeframer {
-    fn framing_profile(&self) -> FramingProfile {
-        FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0)
-    }
-}
-
-impl<C: Checksum> HasFramingProfile for ChecksumFramer<C> {
-    fn framing_profile(&self) -> FramingProfile {
-        FramingProfile::new(
-            FRAMING_GENERATION_V2,
-            self.checksum_alg.algo_id(),
-            C::SIZE as u8,
-        )
-    }
-}
-
-impl<C: Checksum> HasFramingProfile for ChecksumDeframer<C> {
-    fn framing_profile(&self) -> FramingProfile {
-        FramingProfile::new(
-            FRAMING_GENERATION_V2,
-            self.checksum_alg.algo_id(),
-            C::SIZE as u8,
-        )
-    }
-}
-
-macro_rules! delegate_framing_profile {
-    ($($ty:ty where [$($bounds:tt)*]),* $(,)?) => {
-        $(
-            impl<$($bounds)*> HasFramingProfile for $ty {
-                fn framing_profile(&self) -> FramingProfile {
-                    self.inner.framing_profile()
-                }
-            }
-        )*
-    };
-}
-
-delegate_framing_profile!(
-    BoundedFramer<F> where [F: Framer + HasFramingProfile],
-    ValidatingFramer<F, V> where [F: Framer + HasFramingProfile, V: Validator],
-    ValidatingDeframer<D, V> where [D: HasFramingProfile, V: Validator],
-    ObserverFramer<F, C> where [F: Framer + HasFramingProfile, C: Fn(&[u8])],
-    ObserverDeframer<D, C> where [D: HasFramingProfile, C: Fn(&[u8])],
-);
 
 // ---
 // Segment Entry & Lifecycle State
@@ -892,8 +839,8 @@ impl SegmentEntry {
                         usize::try_from(byte_len).ok(),
                     ));
                 }
-                let (actual_len, actual_hash) = Crc32Reader::new(file).finish_to_eof()?;
-                verify_sealed_digest(byte_len, expected_hash, actual_len, actual_hash)
+                let actual = Crc32Reader::new(file).finish_to_eof()?;
+                verify_sealed_digest(byte_len, expected_hash, actual)
             }
         }
     }
@@ -962,8 +909,8 @@ impl SegmentEntry {
                         return recover_res;
                     }
                 }
-                let (actual_len, actual_hash) = reader.into_inner().finish_to_eof()?;
-                verify_sealed_digest(byte_len, expected_hash, actual_len, actual_hash)?;
+                let actual = reader.into_inner().finish_to_eof()?;
+                verify_sealed_digest(byte_len, expected_hash, actual)?;
                 let report = recover_res?;
                 self.verify_sealed_report(&report, byte_len)?;
                 Ok(report)
@@ -1229,7 +1176,7 @@ impl Manifest {
             {
                 continue;
             }
-            if !tracked.contains(&name.to_ascii_lowercase()) && is_managed_file(name) {
+            if is_managed_file(name) && !tracked.contains(&name.to_ascii_lowercase()) {
                 candidates.push((name.to_owned(), entry.path()));
             }
         }
@@ -1615,7 +1562,7 @@ impl Manifest {
 
     /// Reads, CRC-verifies, and validates the committed manifest at `dir.join("MANIFEST")`.
     pub fn read_from_dir(dir: &Path) -> Result<Self> {
-        let mut file = File::open(dir.join(MANIFEST_FILE_NAME))?;
+        let file = File::open(dir.join(MANIFEST_FILE_NAME))?;
         let file_len = file.metadata()?.len();
         if file_len > MAX_MANIFEST_BYTES as u64 {
             return Err(Error::invalid_frame_with(
@@ -1626,7 +1573,16 @@ impl Manifest {
             ));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-        file.read_to_end(&mut bytes)?;
+        file.take(MAX_MANIFEST_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(Error::invalid_frame_with(
+                "manifest file exceeds MAX_MANIFEST_BYTES",
+                Some(bytes.len()),
+                None,
+                Some(MAX_MANIFEST_BYTES),
+            ));
+        }
         Self::decode(&bytes)
     }
 
@@ -1715,7 +1671,7 @@ fn read_framing_profile(src: &[u8], cursor: &mut usize) -> Result<FramingProfile
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::framing::{DeframerExt, FramerExt};
+    use crate::framing::{DefaultDeframer, DefaultFramer, DeframerExt, FramerExt};
     use crate::validation::TableRootValidator;
 
     fn plain_profile() -> FramingProfile {
@@ -1755,7 +1711,7 @@ mod tests {
 
         #[cfg(feature = "crc32")]
         {
-            use crate::checksum::Crc32;
+            use crate::checksum::{Checksum, Crc32};
             assert_eq!(u64::from(crc_dispatch), Crc32::new().calculate(&payload));
         }
     }
@@ -1943,7 +1899,7 @@ mod tests {
             std::io::ErrorKind::BrokenPipe
         );
         assert_eq!(partial_dw.byte_len(), 7);
-        assert_eq!(partial_dw.content_hash(), compute_slice_digest(b"1234567"));
+        assert_eq!(partial_dw.digest(), compute_slice_digest(b"1234567"));
 
         // `u64::MAX` byte-count cap and overflow rejection matching CountingWriter.
         let near_max = SegmentDigest::from_parts(u64::MAX - 2, 0);
@@ -1992,8 +1948,8 @@ mod tests {
         full.extend_from_slice(PREFIX);
         full.extend_from_slice(SUFFIX);
         assert_eq!(final_digest.byte_len(), full.len() as u64);
-        assert_eq!(final_digest.content_hash(), compute_slice_digest(&full));
-        assert_eq!(final_digest.crc32() as u64, compute_slice_digest(&full));
+        assert_eq!(final_digest, compute_slice_digest(&full));
+        assert_eq!(final_digest.crc32(), compute_slice_digest(&full).crc32());
     }
 
     #[test]
@@ -2084,6 +2040,7 @@ mod tests {
         #[cfg(feature = "crc32")]
         {
             use crate::checksum::Crc32;
+            use crate::framing::{ChecksumDeframer, ChecksumFramer};
             let crc_framer = ChecksumFramer::new(Crc32::new())
                 .bounded(4096)
                 .with_validator(TableRootValidator::new());

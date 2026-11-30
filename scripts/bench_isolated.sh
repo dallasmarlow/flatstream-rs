@@ -35,11 +35,11 @@ shift $(( $# < 3 ? $# : 3 ))
 if [ "${1:-}" = "--" ]; then shift; fi
 CARGO_ARGS=("$@")
 HAS_LOCKED=0
-for arg in "${CARGO_ARGS[@]}"; do
+for arg in ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}; do
     if [[ "$arg" == "--locked" ]]; then HAS_LOCKED=1; fi
 done
 if [[ "$HAS_LOCKED" == "0" ]]; then
-    CARGO_ARGS=(--locked "${CARGO_ARGS[@]}")
+    CARGO_ARGS=(--locked ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
 fi
 
 OUT_DIR=docs/benchmark/raw

@@ -10,7 +10,7 @@ fn manifest_crc32(body: &[u8]) -> u32 {
     let mut buf = Vec::with_capacity(MANIFEST_CRC_DOMAIN.len() + body.len());
     buf.extend_from_slice(MANIFEST_CRC_DOMAIN);
     buf.extend_from_slice(body);
-    compute_slice_digest(&buf) as u32
+    compute_slice_digest(&buf).crc32()
 }
 
 fuzz_target!(|data: &[u8]| {
