@@ -1,13 +1,14 @@
 # Findings: what does per-frame position accounting cost?
 
 **Author:** A2 position-accounting characterization (refreshed in A5)
-**Date:** 2026-11-09 (initial A2 collection: 2026-07-25)
+**Date:** 2026-07-25
+**Updated:** 2026-11-12 (clean-tree A5 refresh at `753e618`)
 **Status:** complete — refreshed in A5 with split `framing_only_workloads` and
-`end_to_end_workloads` Gungraun groups on `rustc 1.99.0` after final writer
-fail-stop poisoning, exact partial-write accounting, and `SliceReader` (E5)
-landed. Pinned raw output is retained locally as
-`docs/benchmark/raw/a5_instruction_counts.txt` (pre-hardening prototype snapshot
-retained as `docs/benchmark/raw/a2_position_accounting.txt`).
+`end_to_end_workloads` Gungraun groups on `rustc 1.99.0` at clean commit
+`753e618` after final writer fail-stop poisoning, exact partial-write
+accounting, and `SliceReader` (E5) landed. Pinned raw output is retained locally
+as `docs/benchmark/raw/a5_instruction_counts.txt` (pre-hardening prototype
+snapshot retained as `docs/benchmark/raw/a2_position_accounting.txt`).
 
 ## Hypothesis
 
@@ -127,26 +128,26 @@ All counts below are from the same pinned run
 | Framing | Arm | Instructions / 100 frames | Δ vs `*_direct` | Per frame |
 |---|---|---:|---:|---:|
 | default | `framing_write_direct` (baseline) | 10,637 | — | — |
-| default | `framing_write_accounted` (counter + fail-stop, receipt discarded) | 17,563 | +6,926 | **+69.26** |
-| default | `framing_write_receipt` (full receipt) | 17,768 | +7,131 | **+71.31** |
+| default | `framing_write_accounted` (counter + fail-stop, receipt discarded) | 17,564 | +6,927 | **+69.27** |
+| default | `framing_write_receipt` (full receipt) | 17,767 | +7,130 | **+71.30** |
 | CRC-32 | `framing_write_crc32_direct` (baseline) | 21,546 | — | — |
-| CRC-32 | `framing_write_crc32` (counter + fail-stop, receipt discarded) | 28,474 | +6,928 | **+69.28** |
+| CRC-32 | `framing_write_crc32` (counter + fail-stop, receipt discarded) | 28,473 | +6,927 | **+69.27** |
 | CRC-32 | `framing_write_crc32_receipt` (full receipt) | 28,675 | +7,129 | **+71.29** |
 
 - **Scheme-invariant writer accounting:** Once `FlatBufferBuilder` construction
   and `Vec` growth are excluded, the writer accounting + fail-stop wrapper costs
-  **+69.26 instructions/frame** on default framing and **+69.28
-  instructions/frame** on CRC-32 framing — identical within 0.02 instructions
-  per frame, confirming Hypothesis 3 on the writer path.
+  **+69.27 instructions/frame** on default framing and **+69.27
+  instructions/frame** on CRC-32 framing — identical to the instruction,
+  confirming Hypothesis 3 on the writer path.
 - **Why the writer delta is ~69 instructions/frame (vs ~1–2 in the pre-hardening
   A2 prototype):** Final writer hardening added `reject_if_poisoned()` on entry,
   `CountingWriter` remaining-bytes clamping (`u64::MAX - self.count`) before
   forwarding scalar/vectored writes, checked `record_accepted` byte accounting,
   partial-write and overflow poisoning checks (`bytes_accepted != 0 || self.writer.position_overflowed`),
   and static `NoSync`/`NoPostWriteObserver` completion hooks.
-- **Incremental receipt consumption cost:** Consuming `FrameReceipt` adds 205
-  instructions (**+2.05/frame**) on default framing and 201 instructions
-  (**+2.01/frame**) on CRC-32 framing beyond the discarded-receipt path,
+- **Incremental receipt consumption cost:** Consuming `FrameReceipt` adds 203
+  instructions (**+2.03/frame**) on default framing and 202 instructions
+  (**+2.02/frame**) on CRC-32 framing beyond the discarded-receipt path,
   confirming Hypothesis 2.
 
 ### F2. Reader accounting — `StreamReader` (`framing_only_workloads`)
@@ -154,33 +155,33 @@ All counts below are from the same pinned run
 | Framing | Arm | Instructions / 100 frames | Δ vs `*_direct` | Per frame |
 |---|---|---:|---:|---:|
 | default | `framing_read_direct` (baseline) | 22,879 | — | — |
-| default | `framing_read_accounted` (counter + fail-stop, receipt discarded) | 41,257 | +18,378 | **+183.78** |
-| default | `framing_read_receipt` (full receipt) | 41,564 | +18,685 | **+186.85** |
+| default | `framing_read_accounted` (counter + fail-stop, receipt discarded) | 40,655 | +17,776 | **+177.76** |
+| default | `framing_read_receipt` (full receipt) | 40,962 | +18,083 | **+180.83** |
 | CRC-32 | `framing_read_crc32_direct` (baseline) | 34,079 | — | — |
-| CRC-32 | `framing_read_crc32` (counter + fail-stop, receipt discarded) | 51,962 | +17,883 | **+178.83** |
-| CRC-32 | `framing_read_crc32_receipt` (full receipt) | 52,064 | +17,985 | **+179.85** |
+| CRC-32 | `framing_read_crc32` (counter + fail-stop, receipt discarded) | 51,359 | +17,280 | **+172.80** |
+| CRC-32 | `framing_read_crc32_receipt` (full receipt) | 51,462 | +17,383 | **+173.83** |
 
 - With pre-warmed buffers, `StreamReader`'s `CountingReader` wrapper,
-  fail-stop checks, and `process_all` loop add **+183.78 instructions/frame**
-  (default) and **+178.83 instructions/frame** (CRC-32) over calling
+  fail-stop checks, and `process_all` loop add **+177.76 instructions/frame**
+  (default) and **+172.80 instructions/frame** (CRC-32) over calling
   `Deframer::read_and_deframe` directly on a bare `Cursor`.
 - Consuming `ReadFrame` adds **+3.07 instructions/frame** (default) and
-  **+1.02 instructions/frame** (CRC-32) beyond discarding the receipt.
+  **+1.03 instructions/frame** (CRC-32) beyond discarding the receipt.
 
 ### F3. Reader accounting — `SliceReader` (`framing_only_workloads`)
 
 | Framing | Arm | Instructions / 100 frames | Δ vs `*_slice_direct` | Per frame |
 |---|---|---:|---:|---:|
 | default | `framing_read_slice_direct` (`SliceDeframer`, baseline) | 14,844 | — | — |
-| default | `framing_read_slice_accounted` (`SliceReader::process_all`) | 19,477 | +4,633 | **+46.33** |
-| default | `framing_read_slice_receipt` (`SliceReader::process_all_with_receipt`) | 19,782 | +4,938 | **+49.38** |
+| default | `framing_read_slice_accounted` (`SliceReader::process_all`) | 19,578 | +4,734 | **+47.34** |
+| default | `framing_read_slice_receipt` (`SliceReader::process_all_with_receipt`) | 19,883 | +5,039 | **+50.39** |
 | CRC-32 | `framing_read_crc32_slice_direct` (`SliceDeframer`, baseline) | 25,848 | — | — |
 | CRC-32 | `framing_read_crc32_slice_accounted` (`SliceReader::process_all`) | 31,282 | +5,434 | **+54.34** |
 | CRC-32 | `framing_read_crc32_slice_receipt` (`SliceReader::process_all_with_receipt`) | 31,587 | +5,739 | **+57.39** |
 
 - Because `SliceReader` advances a single `pos: usize` cursor over `&[u8]`
   rather than wrapping two `Read::read_exact` calls per frame in
-  `CountingReader`, its accounting and fail-stop wrapper costs only **+46.33
+  `CountingReader`, its accounting and fail-stop wrapper costs only **+47.34
   instructions/frame** (default) and **+54.34 instructions/frame** (CRC-32) —
   roughly one-quarter of `StreamReader`'s wrapper delta.
 - Consuming `ReadFrame` on `SliceReader` adds **+3.05 instructions/frame** in
@@ -194,17 +195,17 @@ function, the same-run `end_to_end_workloads` counts are:
 
 | Direction / Family | Baseline (`*_direct`) | Accounted (receipt discarded) | Δ / frame | Full receipt (`*_receipt`) | Δ / frame |
 |---|---:|---:|---:|---:|---:|
-| Writer default | 26,145 | 39,083 | +129.38 | 38,980 | +128.35 |
-| Writer CRC-32 | 41,824 | 49,485 | +76.61 | 49,780 | +79.56 |
-| `StreamReader` default | 19,513 | 41,922 | +224.09 | 42,228 | +227.15 |
-| `StreamReader` CRC-32 | 34,646 | 52,425 | +177.79 | 52,529 | +178.83 |
-| `SliceReader` default | 15,012 | 19,643 | +46.31 | 19,948 | +49.36 |
+| Writer default | 26,145 | 39,083 | +129.38 | 38,983 | +128.38 |
+| Writer CRC-32 | 41,824 | 49,484 | +76.60 | 49,581 | +77.57 |
+| `StreamReader` default | 19,513 | 41,320 | +218.07 | 41,626 | +221.13 |
+| `StreamReader` CRC-32 | 34,646 | 51,823 | +171.77 | 51,927 | +172.81 |
+| `SliceReader` default | 15,012 | 19,744 | +47.32 | 20,049 | +50.37 |
 | `SliceReader` CRC-32 | 26,016 | 31,448 | +54.32 | 31,753 | +57.37 |
 
 In `end_to_end_workloads`, `write_accounted` vs `write_direct` includes
 `StreamWriter`'s internal `FlatBufferBuilder` ownership and first-call `Vec`
 growth interactions, which inflate the apparent default writer delta (+129.38 vs
-+76.61 on CRC-32). Similarly, on the `StreamReader` side,
++76.60 on CRC-32). Similarly, on the `StreamReader` side,
 `framing_only_workloads` drives `Cursor<Vec<u8>>` (which invokes `Vec::as_slice`
 on every `read_exact` call, adding ~16–17 instructions per `read_exact` compared
 to `Cursor<&[u8]>`) so the owned `Vec<u8>` can be returned outside Callgrind's
@@ -215,18 +216,18 @@ authoritative per-frame accounting measurement.
 
 ## Conclusion
 
-In the isolated `framing_only_workloads` group on `rustc 1.99.0`:
+In the isolated `framing_only_workloads` group on `rustc 1.99.0` (`753e618`):
 
-- **Writer position accounting + fail-stop checks** cost **69.26–69.28
-  instructions/frame** when receipts are discarded and **71.29–71.31
-  instructions/frame** when consumed (**+2.01–2.05 instructions/frame** for the
+- **Writer position accounting + fail-stop checks** cost **69.27
+  instructions/frame** when receipts are discarded and **71.29–71.30
+  instructions/frame** when consumed (**+2.02–2.03 instructions/frame** for the
   receipt itself).
-- **`StreamReader` position accounting + fail-stop checks** cost **178.83–183.78
-  instructions/frame** when receipts are discarded and **179.85–186.85
-  instructions/frame** when consumed (**+1.02–3.07 instructions/frame** for the
+- **`StreamReader` position accounting + fail-stop checks** cost **172.80–177.76
+  instructions/frame** when receipts are discarded and **173.83–180.83
+  instructions/frame** when consumed (**+1.03–3.07 instructions/frame** for the
   receipt itself).
-- **`SliceReader` position accounting + fail-stop checks** cost **46.33–54.34
-  instructions/frame** when receipts are discarded and **49.38–57.39
+- **`SliceReader` position accounting + fail-stop checks** cost **47.34–54.34
+  instructions/frame** when receipts are discarded and **50.39–57.39
   instructions/frame** when consumed (**+3.05 instructions/frame** for the
   receipt itself).
 
@@ -234,8 +235,8 @@ Hypotheses 1, 2, and 3 all hold in `framing_only_workloads`: accounting +
 fail-stop bookkeeping is nonzero, discarding the receipt costs strictly less
 than consuming it (by ~1–3 instructions/frame across all six pairs), and the
 per-frame accounting cost is virtually invariant between default and CRC-32
-framing (`+69.26` vs `+69.28` on writes; `+183.78` vs `+178.83` on
-`StreamReader`; `+46.33` vs `+54.34` on `SliceReader`).
+framing (`+69.27` vs `+69.27` on writes; `+177.76` vs `+172.80` on
+`StreamReader`; `+47.34` vs `+54.34` on `SliceReader`).
 
 Nothing changes in the public API. The wall-clock positioned-read benchmark
 resolved no forward regression, and receipts eliminate application wire

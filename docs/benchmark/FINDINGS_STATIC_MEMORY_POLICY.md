@@ -1,11 +1,13 @@
 # Findings: static memory-policy dispatch
 
 **Author:** maintainer-directed memory-policy refactor (instruction counts refreshed in A5)
-**Date:** 2026-11-09 (initial E4 collection: 2026-07-25)
+**Date:** 2026-07-25
+**Updated:** 2026-11-12 (clean-tree A5 refresh at `753e618`)
 **Status:** complete — writer instruction counts refreshed in A5 with split
 `framing_only_workloads` and `end_to_end_workloads` Gungraun groups on
-`rustc 1.99.0` (`docs/benchmark/raw/a5_instruction_counts.txt`); Criterion and
-historical `e3`/`e4` snapshots retained locally.
+`rustc 1.99.0` at clean commit `753e618`
+(`docs/benchmark/raw/a5_instruction_counts.txt`); Criterion and historical
+`e3`/`e4` snapshots retained locally.
 
 ## Hypothesis
 
@@ -74,18 +76,18 @@ This is the categorical goal: the default type now carries the zero-sized
 | static adaptive, inactive | 10.826 | +2.498 ns (+30.0 %) |
 
 Criterion cannot resolve a cost for the static no-op policy. In the A5
-refreshed pinned instruction-count run (`docs/benchmark/raw/a5_instruction_counts.txt`,
-`rustc 1.99.0` / LLVM `23.1.1`), the matched-sink `framing_only_workloads`
-group compares `NoMemoryPolicy` against `GateOpenNoOp` (1-byte baseline) over
-an identical pre-warmed `FlatBufferBuilder` and preallocated 8 KiB
-`CountedDurable` sink:
+refreshed pinned instruction-count run at clean commit `753e618`
+(`docs/benchmark/raw/a5_instruction_counts.txt`, `rustc 1.99.0` / LLVM `23.1.1`),
+the matched-sink `framing_only_workloads` group compares `NoMemoryPolicy`
+against `GateOpenNoOp` (1-byte baseline) over an identical pre-warmed
+`FlatBufferBuilder` and preallocated 8 KiB `CountedDurable` sink:
 
 | Group | Configuration | Instructions / 100 frames | Delta |
 |---|---|---:|---:|
 | `framing_only_workloads` | `framing_write_default_warmed` (`NoMemoryPolicy`) | 34,943 | — |
 | `framing_only_workloads` | `framing_write_static_memory_policy_not_due` (`GateOpenNoOp`) | 34,940 | **−3 (−0.01%; −0.03/frame)** |
-| `end_to_end_workloads` | `write_default` (`NoMemoryPolicy`, `Cursor<&mut Vec<u8>>`) | 38,859 | — |
-| `end_to_end_workloads` | `write_static_memory_policy_not_due` (`GateOpenNoOp`, `Cursor<Vec<u8>>`) | 38,344 | −515 (sink-wrapper difference; see note) |
+| `end_to_end_workloads` | `write_default` (`NoMemoryPolicy`, `Cursor<&mut Vec<u8>>`) | 38,858 | — |
+| `end_to_end_workloads` | `write_static_memory_policy_not_due` (`GateOpenNoOp`, `Cursor<Vec<u8>>`) | 38,336 | −522 (sink-wrapper difference; see note) |
 
 Under `rustc 1.99.0` (LLVM 23.1.1), when the internal builder is pre-warmed and
 `GateOpenNoOp::should_reset` returns `None` unconditionally, LLVM inlines
@@ -94,7 +96,7 @@ no-op decision down to **zero measurable instruction overhead** (−3 instructio
 across 100 frames in `framing_only_workloads`). (In `end_to_end_workloads`,
 `write_default` writes to `Cursor<&mut Vec<u8>>` while
 `write_static_memory_policy_not_due` writes to `Cursor<Vec<u8>>` and calls
-`into_inner()`, so the −515 delta there reflects sink construction rather than
+`into_inner()`, so the −522 delta there reflects sink construction rather than
 policy dispatch; the matched-sink `framing_only_workloads` pair is the
 authoritative arbiter.) The adaptive policy's larger wall-clock delta (+2.498
 ns/write) is its actual ratio/counter logic.

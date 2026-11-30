@@ -2,7 +2,8 @@
 
 **Author:** Dallas Marlow
 **Date:** 2026-11-09
-**Status:** complete — isolated raw snapshot retained locally under `docs/benchmark/raw/a8_bufread_eof_probe.txt`
+**Updated:** 2026-11-13 (clean-tree refresh at `753e618`)
+**Status:** complete — isolated clean-tree (`# dirty: no`) raw snapshot retained locally under `docs/benchmark/raw/a8_bufread_eof_probe.txt`
 
 ## Hypothesis
 
@@ -35,6 +36,7 @@ The `"A8 BufRead EOF Probe"` benchmark group in `benches/read_path_copy.rs` comp
 - rustc: `rustc 1.99.0 (b940084d7 2026-09-28) (Homebrew)` — the declared MSRV
 - OS / arch: `Darwin 25.6.0 arm64` (macOS)
 - CPU: Apple M4 Pro (`Mac16,7`)
+- Git revision: `753e618` (`# dirty: no`)
 - Relevant dependency versions (`Cargo.lock`): `crc32fast 1.5.0`
 - Tool: Criterion `0.5.1` via `scripts/bench_isolated.sh`
 - Feature flags: `--features crc32`
@@ -52,23 +54,23 @@ Per-frame latency is computed from Criterion's per-pass median divided by the ex
 
 | Framing / Size | Frames | `read_two_call_probe` Median `[95% CI]` (per frame) | `bufread_header_probe` Median `[95% CI]` (per frame) | Header Probe Δ vs `read_two_call_probe` | `bufread_full_probe` Median `[95% CI]` (per frame) | `slice_reader` Median `[95% CI]` (per frame) |
 |---|---:|---:|---:|---:|---:|---:|
-| `default/64B` | 104,857 | `693.82 µs` `[689.22, 700.13]` (`6.62 ns`) | `623.21 µs` `[621.17, 625.49]` (`5.94 ns`) | **`−0.67 ns/frame` (`−10.2%`)** | `445.25 µs` `[444.09, 446.67]` (`4.25 ns`) | **`322.36 µs`** `[321.61, 323.14]` (**`3.07 ns`**) |
-| `default/4096B` | 2,040 | `215.06 µs` `[214.53, 215.59]` (`105.42 ns`) | `213.70 µs` `[213.22, 214.23]` (`104.75 ns`) | **`−0.67 ns/frame` (`−0.63%`)** | `216.18 µs` `[215.33, 217.36]` (`105.97 ns`) | **`8.59 µs`** `[8.51, 8.69]` (**`4.21 ns`**) |
-| `crc32/64B` | 104,857 | `938.31 µs` `[936.29, 940.64]` (`8.95 ns`) | `819.21 µs` `[815.94, 822.89]` (`7.81 ns`) | **`−1.14 ns/frame` (`−12.7%`)** | `705.02 µs` `[701.97, 709.49]` (`6.72 ns`) | **`542.11 µs`** `[537.77, 547.25]` (**`5.17 ns`**) |
-| `crc32/4096B` | 2,040 | `941.66 µs` `[937.32, 947.31]` (`461.60 ns`) | `929.74 µs` `[926.61, 933.22]` (`455.75 ns`) | **`−5.84 ns/frame` (`−1.27%`)** | `936.72 µs` `[931.81, 942.18]` (`459.18 ns`) | **`728.33 µs`** `[725.92, 730.83]` (**`357.02 ns`**) |
+| `default/64B` | 104,857 | `675.21 µs` `[672.02, 678.54]` (`6.44 ns`) | `616.38 µs` `[613.62, 619.29]` (`5.88 ns`) | **`−0.56 ns/frame` (`−8.7%`)** | `411.84 µs` `[410.25, 413.65]` (`3.93 ns`) | **`316.67 µs`** `[315.29, 318.21]` (**`3.02 ns`**) |
+| `default/4096B` | 2,040 | `211.58 µs` `[210.61, 212.69]` (`103.72 ns`) | `209.73 µs` `[208.60, 211.03]` (`102.81 ns`) | **`−0.91 ns/frame` (`−0.87%`)** | `207.18 µs` `[206.31, 208.16]` (`101.56 ns`) | **`8.225 µs`** `[8.192, 8.262]` (**`4.03 ns`**) |
+| `crc32/64B` | 104,857 | `916.31 µs` `[913.88, 919.02]` (`8.74 ns`) | `792.52 µs` `[789.25, 796.22]` (`7.56 ns`) | **`−1.18 ns/frame` (`−13.5%`)** | `692.70 µs` `[690.18, 695.48]` (`6.61 ns`) | **`512.76 µs`** `[509.93, 515.82]` (**`4.89 ns`**) |
+| `crc32/4096B` | 2,040 | `907.11 µs` `[898.90, 915.74]` (`444.66 ns`) | `905.88 µs` `[897.17, 915.48]` (`444.06 ns`) | **`−0.60 ns/frame` (`−0.14%`)** | `905.62 µs` `[897.39, 914.78]` (`443.93 ns`) | **`710.96 µs`** `[703.62, 719.06]` (**`348.51 ns`**) |
 
-1. **The `BufRead::fill_buf()` header probe (`bufread_header_probe`) saves only `0.67–1.14 ns/frame` on 64 B frames and `0.63–1.27%` on 4 KiB frames.**
-2. **Even when `BufRead::fill_buf()` is extended to consume the entire frame in one step when contiguous (`bufread_full_probe`), it offers no gain at 4 KiB (`105.97 ns` vs `105.42 ns` default; `459.18 ns` vs `461.60 ns` CRC-32)** because `BufReader` still refills its 8 KiB staging buffer from the underlying `Read` source and copies the payload into `buffer[..len]`, and because a `4,096 B` payload frame (`4,100 B` default / `4,104 B` CRC-32 on the wire) leaves only `4,092 B` / `4,088 B` in the 8 KiB `BufReader` buffer after the first frame, causing every second frame to straddle the chunk boundary and fall back to `prototype_bufread_header_probe`.
-3. **`SliceReader` (`slice_reader`) is strictly faster across every configuration (`3.07 ns` vs `5.94 ns` at `default/64B`; `4.21 ns` vs `104.75 ns` at `default/4096B`; `5.17 ns` vs `7.81 ns` at `crc32/64B`; `357.02 ns` vs `455.75 ns` at `crc32/4096B`)** without any chunk-straddling fallback or `BufReader` staging copy.
+1. **The `BufRead::fill_buf()` header probe (`bufread_header_probe`) saves only `0.56–1.18 ns/frame` on 64 B frames and sits within `< 1%` (`−0.87%` default, `−0.14%` CRC-32) on 4 KiB frames.**
+2. **Even when `BufRead::fill_buf()` is extended to consume the entire frame in one step when contiguous (`bufread_full_probe`), it offers negligible gain at 4 KiB (`101.56 ns` vs `103.72 ns` default; `443.93 ns` vs `444.66 ns` CRC-32)** because `BufReader` still refills its 8 KiB staging buffer from the underlying `Read` source and copies the payload into `buffer[..len]`, and because a `4,096 B` payload frame (`4,100 B` default / `4,104 B` CRC-32 on the wire) leaves only `4,092 B` / `4,088 B` in the 8 KiB `BufReader` buffer after the first frame, causing every second frame to straddle the chunk boundary and fall back to `prototype_bufread_header_probe`.
+3. **`SliceReader` (`slice_reader`) is strictly faster across every configuration (`3.02 ns` vs `5.88 ns` at `default/64B`; `4.03 ns` vs `102.81 ns` at `default/4096B`; `4.89 ns` vs `7.56 ns` at `crc32/64B`; `348.51 ns` vs `444.06 ns` at `crc32/4096B`)** without any chunk-straddling fallback or `BufReader` staging copy.
 
 ## Conclusion
 
 **Declined — do not add a `BufRead` specialization or parallel `BufRead` deframer/reader API.**
 
 - `Deframer` and `StreamReader<R, D, M>` are generic over `R: Read` (with `StreamReader` wrapping `R` in `CountingReader<R>`). Because stable Rust does not support trait specialization, using `BufRead::fill_buf()` inside `Deframer` would require either narrowing `Deframer` / `StreamReader` from `Read` to `BufRead` (breaking unbuffered `Read` callers) or adding a duplicate `BufReadDeframer` / `BufStreamReader` surface across all deframers and adapters (`DefaultDeframer`, `ChecksumDeframer`, `ValidatingDeframer`, `ObserverDeframer`).
-- Paying that permanent API and adapter duplication cost for `~0.67–1.14 ns/frame` on tiny 64 B frames (`< 1.3%` at 4 KiB) is not justified, especially since `SliceReader` (`SliceDeframer`) already provides a clean, zero-copy fast path (`3.07–4.21 ns/frame` default) for in-memory and `mmap`-backed slices.
+- Paying that permanent API and adapter duplication cost for `~0.56–1.18 ns/frame` on tiny 64 B frames (`< 1%` at 4 KiB) is not justified, especially since `SliceReader` (`SliceDeframer`) already provides a clean, zero-copy fast path (`3.02–4.03 ns/frame` default) for in-memory and `mmap`-backed slices.
 
 ## Threats to validity
 
-1. **In-memory `Cursor<&[u8]>` beneath `BufReader`:** The underlying `Read` source in this benchmark is `Cursor<&[u8]>`, so `BufReader` refills are in-memory `memcpy`s rather than OS `read(2)` syscalls. Over a real `File` or socket wrapped in `BufReader`, syscall and page-cache costs are larger still, making a `~0.7–1.1 ns/frame` header-probe difference an even smaller fraction of total read time.
+1. **In-memory `Cursor<&[u8]>` beneath `BufReader`:** The underlying `Read` source in this benchmark is `Cursor<&[u8]>`, so `BufReader` refills are in-memory `memcpy`s rather than OS `read(2)` syscalls. Over a real `File` or socket wrapped in `BufReader`, syscall and page-cache costs are larger still, making a `~0.6–1.2 ns/frame` header-probe difference an even smaller fraction of total read time.
 2. **Default 8 KiB `BufReader` chunk size:** `std::io::BufReader::new` uses an 8 KiB (`8,192 B`) buffer, so `64 B` frames (`68 B` / `72 B` on the wire) hit the contiguous fast path ~99% of the time (~120 frames per refill), whereas `4,096 B` frames (`4,100 B` / `4,104 B` on the wire) straddle the buffer boundary on every second frame. Even with a larger `BufReader` capacity, `BufReader` still performs two copies (source → `BufReader` buffer → `Deframer` payload buffer), whereas `SliceReader` performs zero copies.

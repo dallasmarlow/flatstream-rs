@@ -2,6 +2,7 @@
 
 **Author:** Dallas Marlow
 **Date:** 2026-07-29
+**Updated:** 2026-11-13 (E5 `SliceReader` verification & A5 refresh at `753e618`)
 **Status:** complete — isolated runs collected on an Apple M4 Pro, one framing
 group at a time, with the CRC-32 256 KiB point recollected (see Findings)
 
@@ -247,33 +248,34 @@ After implementing `SliceDeframer` and `SliceReader` (`src/framing.rs`, `src/rea
 - rustc: `rustc 1.99.0 (b940084d7 2026-09-28) (Homebrew)`
 - OS / arch: `Darwin 25.6.0 arm64` (macOS)
 - CPU: Apple M4 Pro
+- Git revision: `753e618` (`# dirty: no`, collected 2026-11-13)
 - Raw snapshots: `docs/benchmark/raw/e5_read_path_copy_default.txt`,
   `docs/benchmark/raw/e5_read_path_copy_crc32.txt`
 
 ```bash
-scripts/bench_isolated.sh e5_read_path_copy_default read_path_copy 'default/' -- --features crc32
-scripts/bench_isolated.sh e5_read_path_copy_crc32   read_path_copy 'crc32/'   -- --features crc32
+scripts/bench_isolated.sh e5_read_path_copy_default read_path_copy 'default/' -- --features crc32 --locked
+scripts/bench_isolated.sh e5_read_path_copy_crc32   read_path_copy 'crc32/'   -- --features crc32 --locked
 ```
 
 ### E5 Per-Frame Medians (Same-Run Paired Arms)
 
 | Framing | Size | `read_copy` | `borrow_slice` (model) | `deframe_slice` | `slice_reader` | `memcpy_only` |
 |---------|------|-------------|------------------------|-----------------|----------------|---------------|
-| default | 64 B    | 2.12 ns    | 0.71 ns    | 0.63 ns    | 0.78 ns    | 1.89 ns    |
-| default | 4 KiB   | 64.68 ns   | 3.78 ns    | 4.01 ns    | 3.59 ns    | 68.24 ns   |
-| default | 64 KiB  | 881.42 ns  | 7.54 ns    | 7.86 ns    | 6.88 ns    | 885.04 ns  |
-| default | 256 KiB | 3.64 µs    | 6.86 ns    | 6.25 ns    | 6.29 ns    | 3.65 µs    |
-| crc32   | 64 B    | 6.93 ns    | 3.71 ns    | 3.67 ns    | 3.78 ns    | 1.89 ns    |
-| crc32   | 4 KiB   | 411.46 ns  | 352.21 ns  | 352.07 ns  | 351.50 ns  | 64.96 ns   |
-| crc32   | 64 KiB  | 7.07 µs    | 5.84 µs    | 5.87 µs    | 5.85 µs    | 865.98 ns  |
-| crc32   | 256 KiB | 27.78 µs   | 23.50 µs   | 23.45 µs   | 24.82 µs   | 4.28 µs    |
+| default | 64 B    | 2.12 ns    | 0.72 ns    | 0.64 ns    | 3.08 ns    | 1.79 ns    |
+| default | 4 KiB   | 60.29 ns   | 3.45 ns    | 3.61 ns    | 3.99 ns    | 63.88 ns   |
+| default | 64 KiB  | 803.62 ns  | 6.95 ns    | 8.29 ns    | 5.57 ns    | 813.31 ns  |
+| default | 256 KiB | 3.32 µs    | 6.29 ns    | 5.83 ns    | 6.75 ns    | 3.25 µs    |
+| crc32   | 64 B    | 6.86 ns    | 3.63 ns    | 3.56 ns    | 4.87 ns    | 1.79 ns    |
+| crc32   | 4 KiB   | 397.83 ns  | 337.08 ns  | 336.51 ns  | 338.13 ns  | 62.06 ns   |
+| crc32   | 64 KiB  | 6.69 µs    | 5.63 µs    | 5.63 µs    | 5.64 µs    | 794.33 ns  |
+| crc32   | 256 KiB | 26.19 µs   | 22.60 µs   | 22.64 µs   | 22.65 µs   | 3.24 µs    |
 
 ### E5 Instruction-Count Verification (24 B Telemetry Frames, A5 Run)
 
 While payload copies at ≥ 4 KiB are memory-bandwidth-bound and evaluated via
 Criterion wall-clock medians above, the per-frame parser and reader loop
 overhead on small (24-byte) telemetry frames is characterized by Gungraun
-instruction counts in the A5 pinned run
+instruction counts in the A5 pinned run at clean commit `753e618`
 (`docs/benchmark/raw/a5_instruction_counts.txt`, `rustc 1.99.0 (b940084d7
 2026-09-28)`, LLVM `23.1.1`, `aarch64-unknown-linux-gnu` in
 `rust:1.99.0-bookworm`, `valgrind-3.19.0`, `gungraun-runner 0.19.4`):
@@ -281,37 +283,45 @@ instruction counts in the A5 pinned run
 | Framing | Path (`framing_only_workloads`, 100 frames) | `Read` (`Deframer` / `StreamReader`) | Slice (`SliceDeframer` / `SliceReader`) | Δ (Slice vs `Read`) |
 |---|---|---:|---:|---:|
 | default | Direct deframer (`*_direct`) | 22,879 (228.79/frame) | 14,844 (148.44/frame) | **−8,035 (−80.35/frame, −35.1%)** |
-| default | Accounted reader (`*_accounted`) | 41,257 (412.57/frame) | 19,477 (194.77/frame) | **−21,780 (−217.80/frame, −52.8%)** |
-| default | Full receipt (`*_receipt`) | 41,564 (415.64/frame) | 19,782 (197.82/frame) | **−21,782 (−217.82/frame, −52.4%)** |
+| default | Accounted reader (`*_accounted`) | 40,655 (406.55/frame) | 19,578 (195.78/frame) | **−21,077 (−210.77/frame, −51.8%)** |
+| default | Full receipt (`*_receipt`) | 40,962 (409.62/frame) | 19,883 (198.83/frame) | **−21,079 (−210.79/frame, −51.5%)** |
 | CRC-32 | Direct deframer (`*_crc32*_direct`) | 34,079 (340.79/frame) | 25,848 (258.48/frame) | **−8,231 (−82.31/frame, −24.2%)** |
-| CRC-32 | Accounted reader (`*_crc32*`) | 51,962 (519.62/frame) | 31,282 (312.82/frame) | **−20,680 (−206.80/frame, −39.8%)** |
-| CRC-32 | Full receipt (`*_crc32*_receipt`) | 52,064 (520.64/frame) | 31,587 (315.87/frame) | **−20,477 (−204.77/frame, −39.3%)** |
+| CRC-32 | Accounted reader (`*_crc32*`) | 51,359 (513.59/frame) | 31,282 (312.82/frame) | **−20,077 (−200.77/frame, −39.1%)** |
+| CRC-32 | Full receipt (`*_crc32*_receipt`) | 51,462 (514.62/frame) | 31,587 (315.87/frame) | **−19,875 (−198.75/frame, −38.6%)** |
 
 On 24-byte frames, `SliceDeframer` saves ~80–82 instructions/frame over
 `Deframer::read_and_deframe` (avoiding `Cursor::read_exact` and scratch-buffer
-copying), and `SliceReader` saves ~205–218 instructions/frame over a pre-warmed
+copying), and `SliceReader` saves ~199–211 instructions/frame over a pre-warmed
 `StreamReader` (replacing two `CountingReader` `Read` calls per frame with a
 single `pos: usize` slice advance).
 
 ### E5 Verification Takeaway
 
 1. **Signed deltas vs. the `borrow_slice` model.** On default framing,
-   `SliceDeframer::deframe_slice` is `−11.3%` (`0.63` vs `0.71 ns`) at 64 B,
-   `+6.1%` (`4.01` vs `3.78 ns`) at 4 KiB, `+4.2%` (`7.86` vs `7.54 ns`) at
-   64 KiB, and `−8.9%` (`6.25` vs `6.86 ns`) at 256 KiB; `SliceReader::process_all`
-   (adding `u64` stream-offset accounting and fail-stop poisoning) is `+9.9%`
-   (`0.78` vs `0.71 ns`, `+0.07 ns`) at 64 B, `−5.0%` (`3.59` vs `3.78 ns`) at
-   4 KiB, `−8.8%` (`6.88` vs `7.54 ns`) at 64 KiB, and `−8.3%` (`6.29` vs
-   `6.86 ns`) at 256 KiB. On CRC-32 framing, `deframe_slice` stays within
-   `−1.1%` to `+0.5%` of `borrow_slice` across all sizes (`3.67` vs `3.71 ns`
-   at 64 B through `23.45` vs `23.50 µs` at 256 KiB), while `slice_reader`
-   measures `+1.9%` at 64 B, `−0.2%` at 4 KiB, `+0.2%` at 64 KiB, and `+5.6%`
-   (`24.82` vs `23.50 µs`, `+1.32 µs`) at 256 KiB.
+   `SliceDeframer::deframe_slice` (the direct peer of the uncounted
+   `borrow_slice` model) is `−11.3%` (`0.64` vs `0.72 ns`) at 64 B, `+4.7%`
+   (`3.61` vs `3.45 ns`) at 4 KiB, `+19.2%` (`8.29` vs `6.95 ns`) at 64 KiB,
+   and `−7.3%` (`5.83` vs `6.29 ns`) at 256 KiB. `SliceReader::process_all`
+   layers `u64` stream-offset accounting, `u64::MAX` overflow clamping, and
+   fail-stop poisoning (`+47.34` instructions/frame in Gungraun; `read_copy`
+   calls bare uncounted `Deframer::read_and_deframe` rather than
+   `StreamReader::process_all`): at 64 B that fixed per-frame bookkeeping adds
+   `~2.4 ns/frame` (`3.08` vs `0.72 ns`, `+328.9%` vs `borrow_slice` and
+   `+45.5%` vs uncounted `read_copy`, matching `A8 BufRead EOF Probe`'s
+   `3.02 ns/frame`), while at ≥ 4 KiB it amortizes into the noise floor (`+15.6%`
+   [`3.99` vs `3.45 ns`, `+0.54 ns`] at 4 KiB, `−19.9%` [`5.57` vs `6.95 ns`] at
+   64 KiB, and `+7.4%` [`6.75` vs `6.29 ns`] at 256 KiB). On CRC-32 framing,
+   `deframe_slice` stays within `−2.1%` to `+0.2%` of `borrow_slice` across all
+   sizes (`3.56` vs `3.63 ns` at 64 B through `22.64` vs `22.60 µs` at 256 KiB),
+   while `slice_reader` measures `+34.0%` (`4.87` vs `3.63 ns`, `+1.23 ns`, still
+   `−29.0%` below `read_copy` at `6.86 ns`) at 64 B and stays within `+0.1%` to
+   `+0.3%` of `borrow_slice` across 4 KiB–256 KiB (`338.13` vs `337.08 ns`,
+   `5.64` vs `5.63 µs`, and `22.65` vs `22.60 µs`).
 2. **Confirmed A3 payoff.** On un-checksummed frames ≥ 4 KiB, `SliceReader`
-   eliminates ~94–99.8% of in-memory read time (`64.68 ns → 3.59 ns` at 4 KiB;
-   `3.64 µs → 6.29 ns` at 256 KiB). On CRC-32 frames ≥ 4 KiB, `SliceReader`
-   reclaims the `memcpy` share (~14–17% at 4–64 KiB; `−10.7%` at 256 KiB) while
-   CRC verification continues to dominate total read time, confirming the A3
-   prediction.
+   eliminates `93.4–99.8%` of in-memory read time (`60.29 ns → 3.99 ns` at
+   4 KiB; `803.62 ns → 5.57 ns` at 64 KiB; `3.32 µs → 6.75 ns` at 256 KiB). On
+   CRC-32 frames ≥ 4 KiB, `SliceReader` reclaims the `memcpy` share (`−15.0%` at
+   4 KiB, `−15.8%` at 64 KiB, `−13.5%` at 256 KiB) while CRC verification
+   continues to dominate total read time, confirming the A3 prediction.
 
 [`Read`]: https://doc.rust-lang.org/std/io/trait.Read.html

@@ -1,11 +1,13 @@
 # Findings: static durability-policy cost and checkpoint cadence
 
 **Author:** maintainer-directed E3 implementation (instruction counts refreshed in A5)
-**Date:** 2026-11-09 (initial E3 collection: 2026-07-24)
+**Date:** 2026-07-24
+**Updated:** 2026-11-12 (clean-tree A5 refresh at `753e618`)
 **Status:** complete — per-frame policy dispatch instruction counts refreshed in
 A5 with split `framing_only_workloads` and `end_to_end_workloads` Gungraun
-groups on `rustc 1.99.0` (`docs/benchmark/raw/a5_instruction_counts.txt`);
-Criterion cadence runs and earlier snapshots retained locally.
+groups on `rustc 1.99.0` at clean commit `753e618`
+(`docs/benchmark/raw/a5_instruction_counts.txt`); Criterion cadence runs and
+earlier snapshots retained locally.
 
 ## Hypothesis
 
@@ -102,7 +104,7 @@ only after naming the checkpoint policy.
 
 ### F4. Instruction counts
 
-The A5 pinned aarch64 Linux Gungraun run
+The A5 pinned aarch64 Linux Gungraun run at clean commit `753e618`
 (`docs/benchmark/raw/a5_instruction_counts.txt`; `rustc 1.99.0 (b940084d7
 2026-09-28)`, LLVM `23.1.1`, `aarch64-unknown-linux-gnu` in
 `rust:1.99.0-bookworm`, `valgrind-3.19.0`, `gungraun-runner 0.19.4`,
@@ -115,26 +117,39 @@ continuity group:
 | Group | Configuration | Instructions / 100 frames | Delta |
 |---|---|---:|---:|
 | `framing_only_workloads` | `framing_write_default_warmed` (`NoSync`) | 34,943 | — |
-| `framing_only_workloads` | `framing_write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 35,645 | **+702 (+2.01%; +7.02/frame)** |
-| `framing_only_workloads` | `framing_write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 35,654 | **+711 (+2.03%; +7.11/frame)** |
-| `end_to_end_workloads` | `write_default` (`NoSync`) | 38,859 | — |
-| `end_to_end_workloads` | `write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 39,353 | **+494 (+1.27%; +4.94/frame)** |
-| `end_to_end_workloads` | `write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 39,363 | **+504 (+1.30%; +5.04/frame)** |
+| `framing_only_workloads` | `framing_write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 35,646 | **+703 (+2.01%; +7.03/frame)** |
+| `framing_only_workloads` | `framing_write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 37,549 | **+2,606 (+7.46%; +26.06/frame)** |
+| `end_to_end_workloads` | `write_default` (`NoSync`) | 38,858 | — |
+| `end_to_end_workloads` | `write_static_sync_policy_not_due` (`SyncEveryNFrames(101)`) | 39,353 | **+495 (+1.27%; +4.95/frame)** |
+| `end_to_end_workloads` | `write_static_sync_policy_once` (`SyncEveryNFrames(100)`) | 41,258 | **+2,400 (+6.18%; +24.00/frame)** |
 
-The instruction result confirms the wall-clock mechanism: an installed
-`SyncEveryNFrames` policy has a small, predictable counter/decision cost
-(**7.02 instructions/frame** in `framing_only_workloads` and **4.94
-instructions/frame** in `end_to_end_workloads`), while executing the single mock
-checkpoint adds only **9–10 instructions** across the 100-frame workload.
+The instruction result confirms the wall-clock mechanism on the non-triggering
+path while exposing a codegen-unit inlining cliff across multiple monomorphized
+benchmark call sites:
+
+- An installed non-triggering `SyncEveryNFrames` policy has a small, predictable
+  counter/decision cost (**7.03 instructions/frame** in `framing_only_workloads`
+  and **4.95 instructions/frame** in `end_to_end_workloads`).
+- On the two `*_once` arms (`+1,903` and `+1,905` instructions over their
+  `*_not_due` siblings across 100 frames), Callgrind symbol inspection shows
+  that even with `#[cold]` on `Syncing::checkpoint`, LLVM's bottom-up CGU
+  module-growth threshold inlines `<StreamWriter>::write_with_receipt` into the
+  two `*_not_due` benchmark loops while leaving `<StreamWriter>::write_with_receipt`
+  out-of-line as a direct call (`~19` instructions/frame prologue/epilogue × 100
+  frames) at the two `*_once` call sites inside the 47-benchmark binary. In the
+  wall-clock dispatch benchmark (`§F1`), where fewer monomorphizations share one
+  CGU, `once` vs `not_due` differs by only `+0.017 ns/frame`.
 
 ## Conclusion
 
 The default writer remains a zero-sized, statically dispatched `NoSync`
 specialization. An installed non-triggering `SyncEveryNFrames` policy costs
-about 0.281 ns and **4.94–7.02 instructions per frame** in the mock-sink
-workloads and zero allocations; real durability latency is orders of magnitude
-larger and scales with checkpoint count. Every latency claim must name cadence,
-filesystem, device, OS, and sync mode.
+about 0.281 ns and **4.95–7.03 instructions per frame** when inlined in the
+mock-sink workloads (`~24–26` instructions/frame when LLVM leaves
+`write_with_receipt` out-of-line in the 47-arm Gungraun binary) and zero
+allocations; real durability latency is orders of magnitude larger and scales
+with checkpoint count. Every latency claim must name cadence, filesystem,
+device, OS, and sync mode.
 
 `SyncEveryInterval` was restored by owner direction. Its per-accepted-frame
 monotonic clock check is deliberately opt-in and is not measured here.

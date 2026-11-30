@@ -2,7 +2,8 @@
 
 **Author:** Dallas Marlow
 **Date:** 2026-11-09
-**Status:** complete — isolated raw snapshot retained locally under `docs/benchmark/raw/a9_write_batch.txt`
+**Updated:** 2026-11-13 (clean-tree refresh at `753e618`)
+**Status:** complete — isolated clean-tree (`# dirty: no`) raw snapshot retained locally under `docs/benchmark/raw/a9_write_batch.txt`
 
 ## Hypothesis
 
@@ -32,6 +33,7 @@ The `"A9 Write Batch Adjudication"` benchmark group in `benches/sync_policy.rs` 
 - rustc: `rustc 1.99.0 (b940084d7 2026-09-28) (Homebrew)` — the declared MSRV
 - OS / arch: `Darwin 25.6.0 arm64` (macOS)
 - CPU: Apple M4 Pro (`Mac16,7`)
+- Git revision: `753e618` (`# dirty: no`)
 - Relevant dependency versions (`Cargo.lock`): `flatbuffers 25.12.19`
 - Tool: Criterion `0.5.1` via `scripts/bench_isolated.sh`
 - Feature flags: default
@@ -49,18 +51,18 @@ Per-frame time is the Criterion median for the 1,024-record pass divided by `1,0
 
 | Policy Configuration | Per-Message Median `[95% CI]` (per frame) | Batch `B = 8` Median `[95% CI]` (per frame) | Batch `B = 32` Median `[95% CI]` (per frame) | Batch `B = 128` Median `[95% CI]` (per frame) | Δ (`B = 32..128` vs Per-Message) |
 |---|---:|---:|---:|---:|---:|
-| Simple Mode (`AdaptiveWatermarkPolicy` + `SyncEveryNFrames`) | `15.66 µs` `[15.61, 15.73]` (`15.29 ns`) | `14.67 µs` `[14.61, 14.74]` (`14.33 ns`) | `15.17 µs` `[15.14, 15.21]` (`14.82 ns`) | `15.23 µs` `[15.21, 15.26]` (`14.88 ns`) | **`−0.41 to −0.48 ns/frame` (`−2.7% to −3.1%`)** |
-| Expert Mode (`SyncEveryNFrames`) | `8.12 µs` `[8.07, 8.16]` (`7.92 ns`) | `7.50 µs` `[7.47, 7.55]` (`7.33 ns`) | `7.88 µs` `[7.85, 7.91]` (`7.70 ns`) | `7.76 µs` `[7.75, 7.78]` (`7.58 ns`) | **`−0.23 to −0.35 ns/frame` (`−2.9% to −4.4%`)** |
-| Expert Mode (`SyncEveryInterval`) | `23.29 µs` `[23.22, 23.37]` (`22.74 ns`) | `8.71 µs` `[8.68, 8.75]` (`8.51 ns`) | `8.28 µs` `[8.26, 8.31]` (`8.09 ns`) | `7.95 µs` `[7.93, 7.99]` (`7.77 ns`) | **`−14.65 to −14.97 ns/frame` (`−64.4% to −65.8%`)** |
+| Simple Mode (`AdaptiveWatermarkPolicy` + `SyncEveryNFrames`) | `15.48 µs` `[15.42, 15.54]` (`15.11 ns`) | `14.45 µs` `[14.40, 14.51]` (`14.11 ns`) | `15.01 µs` `[14.94, 15.09]` (`14.66 ns`) | `15.07 µs` `[15.02, 15.13]` (`14.72 ns`) | **`−0.39 to −0.46 ns/frame` (`−2.6% to −3.0%`)** |
+| Expert Mode (`SyncEveryNFrames`) | `7.95 µs` `[7.91, 7.99]` (`7.76 ns`) | `7.33 µs` `[7.29, 7.36]` (`7.15 ns`) | `7.78 µs` `[7.73, 7.83]` (`7.59 ns`) | `7.72 µs` `[7.68, 7.77]` (`7.54 ns`) | **`−0.17 to −0.22 ns/frame` (`−2.2% to −2.9%`)** |
+| Expert Mode (`SyncEveryInterval`) | `23.06 µs` `[22.92, 23.20]` (`22.52 ns`) | `8.71 µs` `[8.67, 8.76]` (`8.51 ns`) | `8.36 µs` `[8.32, 8.41]` (`8.16 ns`) | `8.13 µs` `[8.08, 8.18]` (`7.94 ns`) | **`−14.35 to −14.58 ns/frame` (`−63.7% to −64.7%`)** |
 
-1. **For counter-based policies (`AdaptiveWatermarkPolicy`, `SyncEveryNFrames`), batching saves only `0.23–0.96 ns/frame` (`~0.23–0.48 ns/frame` at `B = 32..128`).** Notice that `B = 8` (`14.33 ns` / `7.33 ns`) is slightly faster than `B = 32` (`14.82 ns` / `7.70 ns`) and `B = 128` (`14.88 ns` / `7.58 ns`), confirming that sub-nanosecond differences here are loop-unrolling / codegen alignment noise rather than real policy-dispatch overhead.
-2. **For `SyncEveryInterval`, batching amortizes the `Instant::now()` clock read (`14.82 ns/frame = 22.74 ns − 7.92 ns`) down to `~1.85 ns/frame` at `B = 8`, `~0.39 ns/frame` at `B = 32`, and `~0.06 ns/frame` at `B = 128`.** However, any caller that already loops over a batch of records can already avoid per-frame `Instant::now()` calls without a new API by using `NoSync` (or `SyncEveryBytes`) on `StreamWriter` and invoking `writer.sync_data()` (or checking its own batch timer) at the end of the batch.
+1. **For counter-based policies (`AdaptiveWatermarkPolicy`, `SyncEveryNFrames`), batching saves only `0.17–1.00 ns/frame` (`0.17–0.46 ns/frame` at `B = 32..128`).** Notice that `B = 8` (`14.11 ns` / `7.15 ns`) is slightly faster than `B = 32` (`14.66 ns` / `7.59 ns`) and `B = 128` (`14.72 ns` / `7.54 ns`), confirming that sub-nanosecond differences here are loop-unrolling / codegen alignment noise rather than real policy-dispatch overhead.
+2. **For `SyncEveryInterval`, batching amortizes the `Instant::now()` clock read (`14.76 ns/frame = 22.52 ns − 7.76 ns`) down to `~1.36 ns/frame` at `B = 8`, `~0.57 ns/frame` at `B = 32`, and `~0.40 ns/frame` at `B = 128` (`8.51 − 7.15`, `8.16 − 7.59`, `7.94 − 7.54` vs the matched-batch `SyncEveryNFrames` arm).** However, any caller that already loops over a batch of records can already avoid per-frame `Instant::now()` calls without a new API by using `NoSync` (or `SyncEveryBytes`) on `StreamWriter` and invoking `writer.sync_data()` (or checking its own batch timer) at the end of the batch.
 
 ## Conclusion
 
 **Declined — do not add `write_batch` to `StreamWriter`.**
 
-- Per-message policy consultation for counter-based memory and durability policies is already sub-nanosecond (`~7–8` instructions, `< 0.5 ns/frame` at `B = 32..128`).
+- Per-message policy consultation for counter-based memory and durability policies is already sub-nanosecond (`~5–7` instructions, `< 0.5 ns/frame` at `B = 32..128`).
 - A public `write_batch` method would complicate fail-stop error reporting (when frame `k` of `B` fails mid-batch, which frames succeeded, what receipts were emitted, and whether the stream is poisoned) while providing zero meaningful speedup over a plain `for item in batch { writer.write(item)?; }` loop.
 - Callers writing in explicit batches that want time-based checkpoints without per-frame `Instant::now()` overhead should call `writer.sync_data()` at their batch boundary.
 

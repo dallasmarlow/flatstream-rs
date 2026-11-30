@@ -2,7 +2,8 @@
 
 **Author:** Dallas Marlow
 **Date:** 2026-11-09
-**Status:** complete — four isolated raw snapshots retained locally under `docs/benchmark/raw/a7_*.txt`
+**Updated:** 2026-11-13 (clean-tree refresh at `753e618`)
+**Status:** complete — four isolated clean-tree (`# dirty: no`) raw snapshots retained locally under `docs/benchmark/raw/a7_*.txt`
 
 ## Hypothesis
 
@@ -54,6 +55,7 @@ Every benchmark arm in `benches/comparative_benchmarks.rs` and `benches/simple_b
 - rustc: `rustc 1.99.0 (b940084d7 2026-09-28) (Homebrew)` — the declared MSRV
 - OS / arch: `Darwin 25.6.0 arm64` (macOS)
 - CPU: Apple M4 Pro (`Mac16,7`)
+- Git revision: `753e618` (`# dirty: no`)
 - Relevant dependency versions (`Cargo.lock`): `flatbuffers 25.12.19`, `bincode 1.3.3`, `serde 1.0.219`, `serde_json 1.0.140`, `crc32fast 1.5.0`, `xxhash-rust 0.8.15`, `crc16 0.4.0`
 - Tool: Criterion `0.5.1` via `scripts/bench_isolated.sh`
 - Feature flags: `--features comparative_bench` (which enables `serde`, `bincode`, `serde_json`, and `all_checksums`)
@@ -71,76 +73,76 @@ Every benchmark arm in `benches/comparative_benchmarks.rs` and `benches/simple_b
 
 ## Findings
 
-All figures below are Criterion medians with 95% confidence intervals `[low, median, high]` from the isolated raw files (`docs/benchmark/raw/a7_*.txt`). Cross-run `change:` lines against older baselines are ignored except where explicitly noted in F1/F4.
+All figures below are Criterion medians with 95% confidence intervals `[low, median, high]` from the isolated clean-tree raw files (`docs/benchmark/raw/a7_*.txt`, commit `753e618`, `# dirty: no`). Cross-run `change:` lines against older baselines are ignored.
 
 ### F1. `comparative_benchmarks.rs` — Simulated Telemetry Streams (`TelemetryEvent`: `u64, u64, f64`)
 
 | Arm | Consumption Model | Wire Frame | Small (100 events) Median `[95% CI]` | Small Per-Event (`Throughput`) | Large (100,000 events) Median `[95% CI]` | Large Per-Event (`Throughput`) |
 |---|---|---:|---:|---:|---:|---:|
-| `flatstream_default` | `borrowed_frame_only` | 36 B | `2.905 µs` `[2.893, 2.918]` | `29.05 ns` (`34.43 M/s`) | `2.665 ms` `[2.656, 2.674]` | `26.65 ns` (`37.53 M/s`) |
-| `flatstream_builder_reuse` | `borrowed_frame_only` | 36 B | `2.939 µs` `[2.928, 2.953]` | `29.39 ns` (`34.03 M/s`) | `2.787 ms` `[2.775, 2.800]` | `27.87 ns` (`35.88 M/s`) |
-| `flatstream_xxhash64` | `borrowed_frame_only` | 44 B | `3.210 µs` `[3.195, 3.226]` | `32.10 ns` (`31.16 M/s`) | `3.010 ms` `[2.999, 3.023]` | `30.10 ns` (`33.23 M/s`) |
-| `flatstream_crc32` | `borrowed_frame_only` | 40 B | `3.614 µs` `[3.598, 3.632]` | `36.14 ns` (`27.67 M/s`) | `3.373 ms` `[3.359, 3.390]` | `33.73 ns` (`29.65 M/s`) |
-| `flatstream_crc16` | `borrowed_frame_only` | 38 B | `7.820 µs` `[7.805, 7.837]` | `78.20 ns` (`12.79 M/s`) | `7.827 ms` `[7.801, 7.859]` | `78.27 ns` (`12.78 M/s`) |
-| `flatstream_default_fields_vector` | `borrowed_fields_consumed` (vector) | 36 B | `3.004 µs` `[2.995, 3.014]` | `30.04 ns` (`33.29 M/s`) | `2.851 ms` `[2.824, 2.884]` | `28.51 ns` (`35.08 M/s`) |
-| `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `4.847 µs` `[4.834, 4.865]` | `48.47 ns` (`20.63 M/s`) | `4.670 ms` `[4.658, 4.686]` | `46.70 ns` (`21.41 M/s`) |
-| `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `5.921 µs` `[5.908, 5.933]` | `59.21 ns` (`16.89 M/s`) | `5.775 ms` `[5.766, 5.784]` | `57.75 ns` (`17.32 M/s`) |
-| `flatstream_crc32_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + CRC-32 + table) | 56 B | `6.825 µs` `[6.803, 6.857]` | `68.25 ns` (`14.65 M/s`) | `6.652 ms` `[6.635, 6.674]` | `66.52 ns` (`15.03 M/s`) |
-| `bincode` | `owned_fields_consumed` (per-msg `Vec`) | 28 B | `3.070 µs` `[3.062, 3.078]` | `30.70 ns` (`32.57 M/s`) | `2.827 ms` `[2.822, 2.835]` | `28.27 ns` (`35.37 M/s`) |
-| `bincode_reused_buf` | `owned_fields_consumed` (reused `Vec`) | 28 B | `972.0 ns` `[968.9, 975.8]` | `9.72 ns` (`102.88 M/s`) | `692.9 µs` `[691.3, 694.3]` | `6.93 ns` (`144.33 M/s`) |
-| `serde_json` | `owned_fields_consumed` | ~62–69 B | `14.38 µs` `[14.33, 14.43]` | `143.75 ns` (`6.96 M/s`) | `14.02 ms` `[13.98, 14.06]` | `140.19 ns` (`7.13 M/s`) |
+| `flatstream_default` | `borrowed_frame_only` | 36 B | `3.088 µs` `[3.077, 3.099]` | `30.88 ns` (`32.39 M/s`) | `2.746 ms` `[2.739, 2.754]` | `27.46 ns` (`36.42 M/s`) |
+| `flatstream_builder_reuse` | `borrowed_frame_only` | 36 B | `3.055 µs` `[3.046, 3.066]` | `30.55 ns` (`32.73 M/s`) | `2.774 ms` `[2.765, 2.786]` | `27.74 ns` (`36.05 M/s`) |
+| `flatstream_xxhash64` | `borrowed_frame_only` | 44 B | `3.376 µs` `[3.362, 3.396]` | `33.76 ns` (`29.62 M/s`) | `3.127 ms` `[3.116, 3.140]` | `31.27 ns` (`31.98 M/s`) |
+| `flatstream_crc32` | `borrowed_frame_only` | 40 B | `3.796 µs` `[3.786, 3.808]` | `37.96 ns` (`26.34 M/s`) | `3.655 ms` `[3.640, 3.674]` | `36.55 ns` (`27.36 M/s`) |
+| `flatstream_crc16` | `borrowed_frame_only` | 38 B | `8.547 µs` `[8.509, 8.591]` | `85.47 ns` (`11.70 M/s`) | `8.273 ms` `[8.250, 8.300]` | `82.73 ns` (`12.09 M/s`) |
+| `flatstream_default_fields_vector` | `borrowed_fields_consumed` (vector) | 36 B | `3.094 µs` `[3.081, 3.110]` | `30.94 ns` (`32.32 M/s`) | `2.769 ms` `[2.758, 2.783]` | `27.69 ns` (`36.11 M/s`) |
+| `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `4.893 µs` `[4.878, 4.913]` | `48.93 ns` (`20.44 M/s`) | `4.566 ms` `[4.552, 4.585]` | `45.66 ns` (`21.90 M/s`) |
+| `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `6.186 µs` `[6.176, 6.196]` | `61.86 ns` (`16.17 M/s`) | `5.726 ms` `[5.709, 5.750]` | `57.26 ns` (`17.46 M/s`) |
+| `flatstream_crc32_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + CRC-32 + table) | 56 B | `6.805 µs` `[6.798, 6.813]` | `68.05 ns` (`14.70 M/s`) | `6.620 ms` `[6.599, 6.644]` | `66.20 ns` (`15.11 M/s`) |
+| `bincode` | `owned_fields_consumed` (per-msg `Vec`) | 28 B | `3.186 µs` `[3.176, 3.199]` | `31.86 ns` (`31.39 M/s`) | `2.832 ms` `[2.825, 2.839]` | `28.32 ns` (`35.32 M/s`) |
+| `bincode_reused_buf` | `owned_fields_consumed` (reused `Vec`) | 28 B | `1.007 µs` `[1.004, 1.011]` | `10.07 ns` (`99.30 M/s`) | `680.4 µs` `[678.1, 683.3]` | `6.80 ns` (`146.97 M/s`) |
+| `serde_json` | `owned_fields_consumed` | ~62–69 B | `14.65 µs` `[14.60, 14.70]` | `146.46 ns` (`6.83 M/s`) | `13.99 ms` `[13.95, 14.04]` | `139.89 ns` (`7.15 M/s`) |
 
 **Key observations from F1:**
 
-1. **Stack-staging `[0u8; 24]` fixed the artificial allocation tax on `flatstream_default`.** Removing the per-message `Vec::with_capacity(24)` in `TelemetryEvent::serialize` reduced `flatstream_default` on the 100k dataset from `2.873 ms` (`post-v027` baseline) to `2.665 ms` (**−7.26%**, `26.65 ns/event`), making `flatstream_default` faster than standard `bincode` (`28.27 ns/event`) on both the 100-event and 100k-event datasets.
-2. **Reading and verifying the 24-byte `Vector<u8>` root (`flatstream_default_fields_vector`) adds only `0.99–1.86 ns/event`** (`30.04 ns` small, `28.51 ns` large), tying standard `bincode` (`30.70 ns` small, `28.27 ns` large).
-3. **Full FlatBuffers table construction + `Verifier` + 3 vtable reads (`flatstream_table_verified_fields`) costs `57.75–59.21 ns/event` (`StreamReader`) or `46.70–48.47 ns/event` (`SliceReader`).** About `~20 ns/event` is the FlatBuffers table builder (`start_table` + 3 `push_slot`s + `end_table` producing a 48 B table vs 32 B vector), `~9 ns/event` is `Verifier::visit_table` + 3 vtable field lookups, and `~11 ns/event` is the `StreamReader` copy vs `SliceReader` zero-copy slice borrow (`57.75 ns − 46.70 ns = 11.05 ns/event`).
-4. **When `bincode` reuses a scratch buffer (`bincode_reused_buf`), raw 24-byte scalar struct serialization + deserialization takes only `6.93–9.72 ns/event`.** Standard `bincode` spends ~70–75% of its time (`~21 ns/event`) in the allocator (`bincode::serialize` allocating a 24 B `Vec<u8>` on write and `vec![0u8; len]` on read). On fixed-width scalar structs where every field is always materialized into an owned struct and schema evolution/structural verification are not needed, buffer-reusing `bincode` is `4.8–6.7×` faster than building and verifying a FlatBuffers table.
+1. **Stack-staging `[0u8; 24]` eliminated the artificial allocation tax on `flatstream_default`.** Without the per-message `Vec::with_capacity(24)` in `TelemetryEvent::serialize`, `flatstream_default` (`30.88 ns` small, `27.46 ns` large) edges standard `bincode` (`31.86 ns` small, `28.32 ns` large) in both isolated runs.
+2. **Reading and verifying the 24-byte `Vector<u8>` root (`flatstream_default_fields_vector`) adds only `0.07–0.23 ns/event`** (`30.94 ns` small, `27.69 ns` large), also edging standard `bincode` (`31.86 ns` small, `28.32 ns` large).
+3. **Full FlatBuffers table construction + `Verifier` + 3 vtable reads (`flatstream_table_verified_fields`) costs `57.26–61.86 ns/event` (`StreamReader`) or `45.66–48.93 ns/event` (`SliceReader`).** About `~18.1–18.2 ns/event` over `flatstream_default` is the FlatBuffers table builder + `Verifier::visit_table` + 3 vtable field lookups (`45.66 ns − 27.46 ns = 18.20 ns/event` large; `48.93 ns − 30.88 ns = 18.05 ns/event` small), and `~11.6–12.9 ns/event` is the `StreamReader` copy and `CountingReader` wrapper vs `SliceReader` zero-copy slice borrow (`57.26 ns − 45.66 ns = 11.60 ns/event` large; `61.86 ns − 48.93 ns = 12.93 ns/event` small).
+4. **When `bincode` reuses a scratch buffer (`bincode_reused_buf`), raw 24-byte scalar struct serialization + deserialization takes only `6.80–10.07 ns/event`.** Standard `bincode` spends ~68–76% of its time (`~21.5–21.8 ns/event`) in the allocator (`bincode::serialize` allocating a 24 B `Vec<u8>` on write and `vec![0u8; len]` on read). On fixed-width scalar structs where every field is always materialized into an owned struct and schema evolution/structural verification are not needed, buffer-reusing `bincode` is `4.9–6.7×` faster than `SliceReader` verified table access (`6.1–8.4×` vs `StreamReader`).
 
 ### F2. `simple_benchmarks.rs` — `MinimalNumeric` (`a: u64, b: u64, c: u64`, 100 messages)
 
 | Group | Arm | Consumption Model | Wire Frame | Median `[95% CI]` (100 msgs) | Per-Message (`Throughput`) |
 |---|---|---|---:|---:|---:|
-| `write_read_cycle_100` | `flatstream_default` | `borrowed_frame_only` | 36 B | `3.286 µs` `[3.272, 3.302]` | `32.86 ns` (`30.44 M/s`) |
-| `write_read_cycle_100` | `flatstream_bounded` | `borrowed_frame_only` | 36 B | `3.236 µs` `[3.230, 3.243]` | `32.36 ns` (`30.90 M/s`) |
-| `write_read_cycle_100` | `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `5.241 µs` `[5.225, 5.263]` | `52.41 ns` (`19.08 M/s`) |
-| `write_read_cycle_100` | `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `6.267 µs` `[6.252, 6.286]` | `62.67 ns` (`15.96 M/s`) |
-| `write_read_cycle_100` | `bincode` | `owned_fields_consumed` (per-msg `Vec`) | 28 B | `3.264 µs` `[3.256, 3.274]` | `32.64 ns` (`30.64 M/s`) |
-| `write_read_cycle_100` | `bincode_reused_buf` | `owned_fields_consumed` (reused `Vec`) | 28 B | `1.033 µs` `[1.029, 1.038]` | `10.33 ns` (`96.81 M/s`) |
-| `write_read_cycle_100` | `serde_json` | `owned_fields_consumed` | ~33–39 B | `9.281 µs` `[9.250, 9.311]` | `92.81 ns` (`10.78 M/s`) |
-| `read_only_100` | `default_deframer` | `borrowed_frame_only` (`StreamReader`) | 36 B | `1.339 µs` `[1.331, 1.347]` | `13.39 ns` (`74.71 M/s`) |
-| `read_only_100` | `bounded_deframer` | `borrowed_frame_only` (`StreamReader`) | 36 B | `1.335 µs` `[1.329, 1.341]` | `13.35 ns` (`74.93 M/s`) |
-| `read_only_100` | `slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `2.368 µs` `[2.360, 2.377]` | `23.68 ns` (`42.24 M/s`) |
-| `read_only_100` | `table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `3.282 µs` `[3.270, 3.297]` | `32.82 ns` (`30.47 M/s`) |
+| `write_read_cycle_100` | `flatstream_default` | `borrowed_frame_only` | 36 B | `3.233 µs` `[3.223, 3.246]` | `32.33 ns` (`30.93 M/s`) |
+| `write_read_cycle_100` | `flatstream_bounded` | `borrowed_frame_only` | 36 B | `3.240 µs` `[3.230, 3.251]` | `32.40 ns` (`30.87 M/s`) |
+| `write_read_cycle_100` | `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `5.284 µs` `[5.272, 5.297]` | `52.84 ns` (`18.93 M/s`) |
+| `write_read_cycle_100` | `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `6.189 µs` `[6.178, 6.206]` | `61.89 ns` (`16.16 M/s`) |
+| `write_read_cycle_100` | `bincode` | `owned_fields_consumed` (per-msg `Vec`) | 28 B | `3.789 µs` `[3.764, 3.817]` | `37.89 ns` (`26.39 M/s`) |
+| `write_read_cycle_100` | `bincode_reused_buf` | `owned_fields_consumed` (reused `Vec`) | 28 B | `994.5 ns` `[992.4, 996.6]` | `9.94 ns` (`100.56 M/s`) |
+| `write_read_cycle_100` | `serde_json` | `owned_fields_consumed` | ~33–39 B | `9.356 µs` `[9.323, 9.393]` | `93.56 ns` (`10.69 M/s`) |
+| `read_only_100` | `default_deframer` | `borrowed_frame_only` (`StreamReader`) | 36 B | `1.350 µs` `[1.346, 1.354]` | `13.50 ns` (`74.07 M/s`) |
+| `read_only_100` | `bounded_deframer` | `borrowed_frame_only` (`StreamReader`) | 36 B | `1.348 µs` `[1.344, 1.351]` | `13.48 ns` (`74.20 M/s`) |
+| `read_only_100` | `slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader` + table) | 52 B | `2.445 µs` `[2.441, 2.450]` | `24.45 ns` (`40.89 M/s`) |
+| `read_only_100` | `table_verified_fields` | `borrowed_fields_consumed` (`StreamReader` + table) | 52 B | `3.397 µs` `[3.390, 3.403]` | `33.97 ns` (`29.44 M/s`) |
 
 ### F3. `simple_benchmarks.rs` — `MinimalString` (`16 B` ASCII UTF-8 string, 100 messages)
 
 | Group | Arm | Consumption Model | Wire Frame | Median `[95% CI]` (100 msgs) | Per-Message (`Throughput`) |
 |---|---|---|---:|---:|---:|
-| `write_read_cycle_100` | `flatstream_default` | `borrowed_frame_only` | 28 B | `3.630 µs` `[3.617, 3.644]` | `36.30 ns` (`27.55 M/s`) |
-| `write_read_cycle_100` | `flatstream_bounded` | `borrowed_frame_only` | 28 B | `3.554 µs` `[3.542, 3.568]` | `35.54 ns` (`28.14 M/s`) |
-| `write_read_cycle_100` | `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader`, zero-copy `&str`) | 40 B | `4.905 µs` `[4.880, 4.934]` | `49.05 ns` (`20.39 M/s`) |
-| `write_read_cycle_100` | `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader`, zero-copy `&str`) | 40 B | `5.600 µs` `[5.573, 5.627]` | `56.00 ns` (`17.86 M/s`) |
-| `write_read_cycle_100` | `bincode` | `owned_fields_consumed` (allocates `String` per decode) | 28 B | `5.286 µs` `[5.240, 5.336]` | `52.86 ns` (`18.92 M/s`) |
-| `write_read_cycle_100` | `bincode_reused_buf` | `owned_fields_consumed` (reused wire buf; still allocates `String` per decode) | 28 B | `2.763 µs` `[2.748, 2.779]` | `27.63 ns` (`36.19 M/s`) |
-| `write_read_cycle_100` | `serde_json` | `owned_fields_consumed` (allocates `String` per decode) | 28 B | `7.963 µs` `[7.928, 8.002]` | `79.63 ns` (`12.56 M/s`) |
-| `read_only_100` | `default_deframer` | `borrowed_frame_only` (`StreamReader`) | 28 B | `1.365 µs` `[1.358, 1.371]` | `13.65 ns` (`73.28 M/s`) |
-| `read_only_100` | `bounded_deframer` | `borrowed_frame_only` (`StreamReader`) | 28 B | `1.373 µs` `[1.367, 1.380]` | `13.73 ns` (`72.86 M/s`) |
-| `read_only_100` | `slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader`, zero-copy `&str`) | 40 B | `1.916 µs` `[1.910, 1.922]` | `19.16 ns` (`52.20 M/s`) |
-| `read_only_100` | `table_verified_fields` | `borrowed_fields_consumed` (`StreamReader`, zero-copy `&str`) | 40 B | `2.502 µs` `[2.495, 2.509]` | `25.02 ns` (`39.98 M/s`) |
+| `write_read_cycle_100` | `flatstream_default` | `borrowed_frame_only` | 28 B | `3.622 µs` `[3.600, 3.646]` | `36.22 ns` (`27.61 M/s`) |
+| `write_read_cycle_100` | `flatstream_bounded` | `borrowed_frame_only` | 28 B | `3.563 µs` `[3.537, 3.592]` | `35.63 ns` (`28.06 M/s`) |
+| `write_read_cycle_100` | `flatstream_slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader`, zero-copy `&str`) | 40 B | `4.714 µs` `[4.687, 4.743]` | `47.14 ns` (`21.21 M/s`) |
+| `write_read_cycle_100` | `flatstream_table_verified_fields` | `borrowed_fields_consumed` (`StreamReader`, zero-copy `&str`) | 40 B | `5.550 µs` `[5.526, 5.578]` | `55.50 ns` (`18.02 M/s`) |
+| `write_read_cycle_100` | `bincode` | `owned_fields_consumed` (allocates `String` per decode) | 28 B | `5.412 µs` `[5.369, 5.458]` | `54.12 ns` (`18.48 M/s`) |
+| `write_read_cycle_100` | `bincode_reused_buf` | `owned_fields_consumed` (reused wire buf; still allocates `String` per decode) | 28 B | `2.619 µs` `[2.600, 2.639]` | `26.19 ns` (`38.19 M/s`) |
+| `write_read_cycle_100` | `serde_json` | `owned_fields_consumed` (allocates `String` per decode) | 28 B | `8.363 µs` `[8.319, 8.412]` | `83.63 ns` (`11.96 M/s`) |
+| `read_only_100` | `default_deframer` | `borrowed_frame_only` (`StreamReader`) | 28 B | `1.319 µs` `[1.311, 1.327]` | `13.19 ns` (`75.83 M/s`) |
+| `read_only_100` | `bounded_deframer` | `borrowed_frame_only` (`StreamReader`) | 28 B | `1.317 µs` `[1.310, 1.324]` | `13.17 ns` (`75.94 M/s`) |
+| `read_only_100` | `slice_table_verified_fields` | `borrowed_fields_consumed` (`SliceReader`, zero-copy `&str`) | 40 B | `1.846 µs` `[1.833, 1.861]` | `18.46 ns` (`54.18 M/s`) |
+| `read_only_100` | `table_verified_fields` | `borrowed_fields_consumed` (`StreamReader`, zero-copy `&str`) | 40 B | `2.616 µs` `[2.606, 2.627]` | `26.16 ns` (`38.23 M/s`) |
 
 **Key observations from F2 & F3:**
 
-1. **On string/variable-length payloads (`MinimalString`), FlatStream's verified table path with `SliceReader` (`49.05 ns/msg`) beats standard `bincode` (`52.86 ns/msg`) on the full write+read cycle and achieves `19.16 ns/msg` (`52.20 M msgs/s`) on read-only verified `&str` access.** Even `bincode_reused_buf` slows from `10.33 ns/msg` (numeric) to `27.63 ns/msg` (string) because `bincode::deserialize::<MinimalString>` must allocate a heap `String` on every message (`+17.3 ns/msg` allocation tax), whereas FlatBuffers verifies the UTF-8 string in-place and returns a borrowed `&str` with zero heap allocations.
-2. **Adding `black_box(payload)` in `benches/simple_benchmarks.rs` closed a dead-store-elimination artifact in the older `read_only_100` numbers.** Previously, `read_only_100` passed `|_payload| { count += 1; Ok(()) }` without observing `_payload`. Because `Cursor<&Vec<u8>>` is inlined into `StreamReader::process_all`, LLVM dead-store-eliminated the payload `memcpy` into `StreamReader`'s internal buffer, reporting an artificial `~494–502 ns` (`~5 ns/msg`) that measured only header-length advancement. With `black_box(payload)` present, `StreamReader` performs the actual 24–32 B copy (`13.39–13.65 ns/msg`).
+1. **On string/variable-length payloads (`MinimalString`), FlatStream's verified table path with `SliceReader` (`47.14 ns/msg`) beats standard `bincode` (`54.12 ns/msg`) on the full write+read cycle and achieves `18.46 ns/msg` (`54.18 M msgs/s`) on read-only verified `&str` access.** Even `bincode_reused_buf` slows from `9.94 ns/msg` (numeric) to `26.19 ns/msg` (string) because `bincode::deserialize::<MinimalString>` must allocate a heap `String` on every message (`+16.3 ns/msg` allocation tax), whereas FlatBuffers verifies the UTF-8 string in-place and returns a borrowed `&str` with zero heap allocations.
+2. **Adding `black_box(payload)` in `benches/simple_benchmarks.rs` closed a dead-store-elimination artifact in the older `read_only_100` numbers.** Previously, `read_only_100` passed `|_payload| { count += 1; Ok(()) }` without observing `_payload`. Because `Cursor<&Vec<u8>>` is inlined into `StreamReader::process_all`, LLVM dead-store-eliminated the payload `memcpy` into `StreamReader`'s internal buffer, reporting an artificial `~494–502 ns` (`~5 ns/msg`) that measured only header-length advancement. With `black_box(payload)` present, `StreamReader` performs the actual 24–32 B copy (`13.17–13.50 ns/msg`).
 
 ## Conclusion
 
 1. **No unqualified "FlatStream is faster than `bincode`" claim should be made in public documentation.** The honest engineering comparison depends on payload shape and consumption model:
-   - **Tiny fixed-width scalar structs (`3 × u64`) materialized in full:** `bincode` with a reused scratch buffer (`bincode_reused_buf`, `6.93–10.33 ns/msg`) is faster than FlatBuffers table construction + verification (`46.70–62.67 ns/msg`), because `bincode` copies 24 raw bytes without vtable construction or structural `Verifier` bounds checks.
-   - **Standard per-message `bincode::serialize` / `deserialize` vs FlatStream vector/frame paths:** FlatStream's zero-allocation builder-reuse write + borrowed-read path (`26.65–29.05 ns/msg` frame-only, `28.51–30.04 ns/msg` verified vector fields) matches or slightly edges standard `bincode` (`28.27–32.64 ns/msg`).
-   - **Variable-length / string / vector payloads and selective field access:** Whenever owned deserialization must allocate heap containers (`String`, `Vec`) per message, or when readers inspect a subset of fields or skip frames, FlatStream's zero-copy borrowed access (`SliceReader` at `19.16 ns/msg` read-only and `49.05 ns/msg` write+read on `MinimalString`) avoids per-message heap allocations while still enforcing structural `Verifier` bounds and UTF-8 validity.
-   - **vs `serde_json`:** FlatStream is `2.4–5.3×` faster than `serde_json` across all tested workloads and consumption models.
+   - **Tiny fixed-width scalar structs (`3 × u64`) materialized in full:** `bincode` with a reused scratch buffer (`bincode_reused_buf`, `6.80–10.07 ns/msg`) is faster than FlatBuffers table construction + verification (`45.66–61.89 ns/msg`), because `bincode` copies 24 raw bytes without vtable construction or structural `Verifier` bounds checks.
+   - **Standard per-message `bincode::serialize` / `deserialize` vs FlatStream vector/frame paths:** FlatStream's zero-allocation builder-reuse write + borrowed-read path (`27.46–32.33 ns/msg` frame-only, `27.69–30.94 ns/msg` verified vector fields) slightly beats standard `bincode` (`28.32–37.89 ns/msg`).
+   - **Variable-length / string / vector payloads and selective field access:** Whenever owned deserialization must allocate heap containers (`String`, `Vec`) per message, or when readers inspect a subset of fields or skip frames, FlatStream's zero-copy borrowed access (`SliceReader` at `18.46 ns/msg` read-only and `47.14 ns/msg` write+read on `MinimalString`) avoids per-message heap allocations while still enforcing structural `Verifier` bounds and UTF-8 validity.
+   - **vs `serde_json`:** FlatStream is `1.5–5.1×` faster than `serde_json` across all tested workloads and consumption models (`2.2–5.1×` on `TelemetryEvent`; `1.5–2.9×` on `MinimalNumeric` / `MinimalString`).
 2. **Public documentation update (`README.md`):** The comparative benchmark section in `README.md` is updated in the same commit to report both the workflow (`borrowed_frame_only`) and equal-work (`borrowed_fields_consumed` vs `owned_fields_consumed`) numbers from this isolated collection and to explain the dead-store-elimination fix on `simple_benchmarks.rs`.
 
 ## Threats to validity

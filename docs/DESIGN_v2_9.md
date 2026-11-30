@@ -1,10 +1,10 @@
 # Design Document: flatstream-rs v2.9 — Borrowed-Slice Reader, Normative Manifest Contract, and Benchmark Adjudications
 
 **Version:** 1.1
-**Status:** Implemented on `v0.2.9` branch (pre-release)
+**Status:** Implemented (`v0.2.9` release)
 **Author:** Dallas Marlow
 **Date:** 2026-11-09
-**Updated:** 2026-11-11
+**Updated:** 2026-11-13
 
 ## 1. Overview
 
@@ -100,26 +100,27 @@ deframers still scan payload bytes to compute the checksum.
 
 ### 2.3 Measured Performance (`FINDINGS_READ_PATH_COPY.md`)
 
-On an Apple M4 Pro (`rustc 1.99.0`), `SliceReader` eliminates the payload copy
-across all payload sizes (`e5_read_path_copy_default.txt`,
-`e5_read_path_copy_crc32.txt`; see `docs/benchmark/FINDINGS_READ_PATH_COPY.md` §E5):
+On an Apple M4 Pro (`rustc 1.99.0`, clean commit `753e618`), `SliceDeframer` and
+`SliceReader` eliminate the payload copy across all payload sizes
+(`e5_read_path_copy_default.txt`, `e5_read_path_copy_crc32.txt`; see
+`docs/benchmark/FINDINGS_READ_PATH_COPY.md` §E5):
 
-| Framing | Payload Size | `Deframer::read_and_deframe` (`read_copy`) | `SliceReader` (`slice_reader`) | Speedup |
-|---|---:|---:|---:|---:|
-| `DefaultDeframer` | 64 B | `2.12 ns` | `0.78 ns` | `2.72×` |
-| `DefaultDeframer` | 4 KiB | `64.68 ns` | `3.59 ns` | `18.0×` (`−94.5%`) |
-| `DefaultDeframer` | 64 KiB | `881.42 ns` | `6.88 ns` | `128×` (`−99.2%`) |
-| `DefaultDeframer` | 256 KiB | `3.64 µs` | `6.29 ns` | `579×` (`−99.8%`) |
-| `ChecksumDeframer<Crc32>` | 64 B | `6.93 ns` | `3.78 ns` | `1.83×` |
-| `ChecksumDeframer<Crc32>` | 4 KiB | `411.46 ns` | `351.50 ns` | `1.17×` (`−14.6%`) |
-| `ChecksumDeframer<Crc32>` | 64 KiB | `7.07 µs` | `5.85 µs` | `1.21×` (`−17.3%`) |
-| `ChecksumDeframer<Crc32>` | 256 KiB | `27.78 µs` | `24.82 µs` | `1.12×` (`−10.7%`) |
+| Framing | Payload Size | `Deframer::read_and_deframe` (`read_copy`, uncounted) | `SliceDeframer` (`deframe_slice`, uncounted) | `SliceReader` (`slice_reader`, accounted) | `SliceReader` vs `read_copy` |
+|---|---:|---:|---:|---:|---:|
+| `DefaultDeframer` | 64 B | `2.12 ns` | `0.64 ns` | `3.08 ns` | `0.69×` (`+45.5%`; `+47.34` insns accounting vs uncounted `read_copy`) |
+| `DefaultDeframer` | 4 KiB | `60.29 ns` | `3.61 ns` | `3.99 ns` | `15.1×` (`−93.4%`) |
+| `DefaultDeframer` | 64 KiB | `803.62 ns` | `8.29 ns` | `5.57 ns` | `144×` (`−99.3%`) |
+| `DefaultDeframer` | 256 KiB | `3.32 µs` | `5.83 ns` | `6.75 ns` | `491×` (`−99.8%`) |
+| `ChecksumDeframer<Crc32>` | 64 B | `6.86 ns` | `3.56 ns` | `4.87 ns` | `1.41×` (`−29.0%`) |
+| `ChecksumDeframer<Crc32>` | 4 KiB | `397.83 ns` | `336.51 ns` | `338.13 ns` | `1.18×` (`−15.0%`) |
+| `ChecksumDeframer<Crc32>` | 64 KiB | `6.69 µs` | `5.63 µs` | `5.64 µs` | `1.19×` (`−15.8%`) |
+| `ChecksumDeframer<Crc32>` | 256 KiB | `26.19 µs` | `22.64 µs` | `22.65 µs` | `1.16×` (`−13.5%`) |
 
 In the pinned Gungraun instruction-count suite (`FINDINGS_POSITION_ACCOUNTING.md`),
-`SliceReader`'s single-cursor position accounting costs `+46.33`
+`SliceReader`'s single-cursor position accounting costs `+47.34`
 instructions/frame (default) and `+54.34` instructions/frame (CRC-32) over bare
 `SliceDeframer::deframe_slice`, roughly one-quarter of `StreamReader`'s
-`CountingReader` wrapper cost (`+183.78` / `+178.83` instructions/frame).
+`CountingReader` wrapper cost (`+177.76` / `+172.80` instructions/frame).
 
 ---
 
@@ -286,16 +287,17 @@ Trailer (4 bytes):
    FlatBuffers vector and table field reads over both `StreamReader` and
    `SliceReader`), and `owned_fields_consumed` (`bincode`, `bincode_reused_buf`,
    `serde_json`). On 16-byte UTF-8 string payloads (`MinimalString`),
-   `SliceReader` with verified table access (`49.05 ns/msg` write+read,
-   `19.16 ns/msg` read-only) beats standard `bincode` (`52.86 ns/msg`) because
+   `SliceReader` with verified table access (`47.14 ns/msg` write+read,
+   `18.46 ns/msg` read-only) beats standard `bincode` (`54.12 ns/msg`) because
    FlatBuffers borrows `&str` zero-copy without allocating a heap `String` per
    message.
 2. **`BufRead::fill_buf()` EOF probe — Declined (`FINDINGS_BUFREAD_EOF_PROBE.md`):**
    Replacing the two-call `read_exact` header probe with a `BufRead::fill_buf()`
-   fast path saves only `0.67–1.14 ns/frame` at 64 B and `< 1.3%` at 4 KiB,
-   while `SliceReader` (`3.07–4.21 ns/frame` default) is faster at every frame
-   size without duplicating the `Deframer` / `StreamReader` trait hierarchy.
+   fast path saves only `0.56–1.18 ns/frame` at 64 B and `< 1%` (`−0.87%` to
+   `−0.14%`) at 4 KiB, while `SliceReader` (`3.02–4.03 ns/frame` default) is
+   faster at every frame size without duplicating the `Deframer` /
+   `StreamReader` trait hierarchy.
 3. **`StreamWriter::write_batch` — Declined (`FINDINGS_WRITE_BATCH.md`):**
    Batching static counter-based policies (`AdaptiveWatermarkPolicy`,
-   `SyncEveryNFrames`) saves `< 0.5 ns/frame` at `B = 32..128` while
-   complicating mid-batch fail-stop error reporting.
+   `SyncEveryNFrames`) saves `0.17–0.46 ns/frame` (`< 0.5 ns/frame`) at
+   `B = 32..128` while complicating mid-batch fail-stop error reporting.
