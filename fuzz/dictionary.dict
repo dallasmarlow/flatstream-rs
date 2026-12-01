@@ -72,3 +72,19 @@ fb_root_12="\x0c\x00\x00\x00"
 fb_unaligned_root="\x05\x00\x00\x00"
 # Zero soffset after root=4 (triggers invalid vtable offset)
 fb_zero_soffset="\x04\x00\x00\x00\x00\x00\x00\x00"
+
+# --- Manifest v1 headers, framing profiles, and segment names ----------------
+# v1 header prefix: version=1 (u16 LE), flags=0 (u16 LE)
+manifest_v1_hdr="\x01\x00\x00\x00"
+# Framing profiles: framing_generation=2 (u16 LE), algo_id (u8), width (u8)
+manifest_profile_none="\x02\x00\x00\x00"
+manifest_profile_xxh64="\x02\x00\x01\x08"
+manifest_profile_crc32="\x02\x00\x02\x04"
+manifest_profile_crc16="\x02\x00\x03\x02"
+manifest_profile_custom="\x02\x00\x80\x04"
+# Reserved and traversal filenames for validate_segment_file_name
+manifest_name_reserved="MANIFEST"
+manifest_name_tmp="MANIFEST.tmp"
+manifest_seg_name="00000001.seg"
+manifest_path_traversal="../seg"
+manifest_win_drive="C:seg"

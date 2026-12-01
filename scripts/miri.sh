@@ -5,14 +5,17 @@
 # range/offset arithmetic, and opt-in `unsafe_typed` unchecked root access that
 # ordinary tests execute but cannot prove sound.
 #
-# Scope remains deliberately targeted: `--lib`, `--test positioned_reads`,
+# Scope remains deliberately targeted: `--lib`, `--test io_fault_injection`,
+# `--test position_accounting_faults`, `--test positioned_reads`,
 # `--test robustness_tests`, and `--test stream_deserialize_integration_tests`
 # with `--features all_checksums,unsafe_typed`. The retained `BufReader<File>`
 # case in `positioned_reads` is ignored under Miri because isolation forbids
 # tempfile-backed filesystem access; gate.sh executes it natively. All in-memory
 # caller-scratch borrowing, slice-reader range arithmetic, truncation sweeps,
-# receipt-bound, one-byte-read, partial-frame retry, and `unsafe_typed` cases
-# run under Miri.
+# receipt-bound, one-byte-read, partial-frame retry, writer/reader fault
+# injection, vectored/short-write and durability-failure paths, position
+# accounting under torn tails/device errors/memory policies, and `unsafe_typed`
+# cases run under Miri.
 #
 # Manually invoked locally; there is no CI schedule. Miri requires a nightly
 # toolchain. When rustup with a nightly is present, it is used directly.
@@ -25,6 +28,8 @@ cd "$(dirname "$0")/.."
 
 MIRI_TARGETS=(
     --lib
+    --test io_fault_injection
+    --test position_accounting_faults
     --test positioned_reads
     --test robustness_tests
     --test stream_deserialize_integration_tests

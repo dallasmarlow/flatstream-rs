@@ -1,15 +1,15 @@
 use flatstream::{
-    recover_with, Deframer, ErrorKind, FrameReceipt, RecoveryEnd, SliceDeframer, SliceReader,
-    StreamReader,
+    read_frame_at, recover_with, Deframer, ErrorKind, FrameReceipt, RecoveryEnd, RetrySafeDeframer,
+    SliceDeframer, SliceReader, StreamReader,
 };
 use std::io::Cursor;
 
 // The deframers default to the FlatBuffers maximum (2 GiB), so untrusted input
 // is read through an explicitly tightened bound (the recommended setup).
 // Arbitrary bytes must never panic, hang, or allocate past that bound; every
-// yielded payload respects it, and StreamReader, SliceReader, and recover must
-// exhibit byte-for-byte parity on frames, receipts, error kinds, bytes_consumed(),
-// and fail-stop poisoning.
+// yielded payload respects it, and StreamReader, SliceReader, recover_with, and
+// read_frame_at must exhibit byte-for-byte parity on frames, receipts, error
+// kinds, bytes_consumed(), and fail-stop poisoning.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 pub fn same_error_kind(a: &ErrorKind, b: &ErrorKind) -> bool {
@@ -55,7 +55,10 @@ pub fn same_error_kind(a: &ErrorKind, b: &ErrorKind) -> bool {
     }
 }
 
-pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: D) {
+pub fn assert_parity<D: Deframer + SliceDeframer + RetrySafeDeframer + Copy>(
+    data: &[u8],
+    deframer: D,
+) {
     let mut stream_reader = StreamReader::new(Cursor::new(data), deframer);
     let mut slice_reader = SliceReader::new(data, deframer);
     let mut expected_frames: Vec<FrameReceipt> = Vec::new();
@@ -126,12 +129,13 @@ pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: 
         Ok(())
     });
 
-    match (terminal_err, rec_res) {
+    match (&terminal_err, &rec_res) {
         (None, Ok(report)) => {
             assert_eq!(report.end, RecoveryEnd::CleanEof);
             assert_eq!(report.frames, expected_frames.len() as u64);
             assert_eq!(recovered_receipts, expected_frames);
             assert_eq!(report.last_good_offset, data.len() as u64);
+            assert_eq!(report.last_good_offset, last_good_offset);
         }
         (Some(ErrorKind::UnexpectedEof), Ok(report)) => {
             assert_eq!(report.end, RecoveryEnd::TornTail);
@@ -139,7 +143,7 @@ pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: 
             assert_eq!(recovered_receipts, expected_frames);
             assert_eq!(report.last_good_offset, last_good_offset);
         }
-        (Some(ref reader_kind), Err(rec_err)) => {
+        (Some(reader_kind), Err(rec_err)) => {
             assert_eq!(recovered_receipts, expected_frames);
             assert!(
                 same_error_kind(reader_kind, rec_err.kind()),
@@ -149,5 +153,51 @@ pub fn assert_parity<D: Deframer + SliceDeframer + Copy>(data: &[u8], deframer: 
             );
         }
         (r, rec) => panic!("Reader vs recover divergence: {:?} vs {:?}", r, rec),
+    }
+
+    // Stateless positioned lookup parity: every recovered receipt must roundtrip
+    // identically through `read_frame_at` while reusing `scratch`.
+    for &receipt in &expected_frames {
+        let rf = read_frame_at(
+            &mut Cursor::new(data),
+            &deframer,
+            receipt.frame_start,
+            &mut scratch,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rf.receipt, receipt);
+        let end = usize::try_from(receipt.end()).unwrap();
+        assert_eq!(rf.payload, &data[end - rf.payload.len()..end]);
+    }
+
+    // Terminal boundary parity at `last_good_offset`.
+    let tail_res = read_frame_at(
+        &mut Cursor::new(data),
+        &deframer,
+        last_good_offset,
+        &mut scratch,
+    );
+    match (&terminal_err, tail_res) {
+        (None, Ok(None)) => {}
+        (Some(ErrorKind::UnexpectedEof), Err(tail_err)) => {
+            assert!(
+                matches!(tail_err.kind(), ErrorKind::UnexpectedEof),
+                "expected UnexpectedEof from read_frame_at at TornTail, got {:?}",
+                tail_err
+            );
+        }
+        (Some(reader_kind), Err(tail_err)) => {
+            assert!(
+                same_error_kind(reader_kind, tail_err.kind()),
+                "Reader vs read_frame_at error mismatch: {:?} vs {:?}",
+                reader_kind,
+                tail_err
+            );
+        }
+        (expected, actual) => panic!(
+            "Reader vs read_frame_at tail divergence: {:?} vs {:?}",
+            expected, actual
+        ),
     }
 }

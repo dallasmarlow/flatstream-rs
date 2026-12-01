@@ -864,6 +864,10 @@ impl SegmentEntry {
     ///   without truncating the file. Because `on_frame` runs incrementally
     ///   during the single read pass, callers should discard partial index state
     ///   built for a segment if `recover_segment_file_with` returns `Err`.
+    ///
+    /// `Copy` deframers (e.g., `ChecksumDeframer<Crc32>`) can be passed by value,
+    /// while non-`Copy` composed adapters borrow via `&deframer`
+    /// (`impl<D: Deframer + ?Sized> Deframer for &D`).
     pub fn recover_segment_file_with<D, F>(
         &self,
         dir: &Path,
@@ -1236,6 +1240,10 @@ impl Manifest {
     /// and checks that `app_id`, `default_framing`, and `default_schema_generation` match
     /// `strategy` and `expected_schema_generation`.
     ///
+    /// `default_schema_id` and per-segment `schema_id` are descriptive metadata
+    /// not enforced by `verify_defaults`; callers that require a specific schema
+    /// identifier must verify them explicitly.
+    ///
     /// Use this method for multi-generation segment sets where historical sealed segments
     /// retain an older `framing` or `schema_generation`; each segment must then be
     /// verified with [`SegmentEntry::verify_strategy`] or [`SegmentEntry::recover_segment_file_with`]
@@ -1262,6 +1270,10 @@ impl Manifest {
     /// Validates this manifest and checks that `app_id`, `default_framing`,
     /// `default_schema_generation`, and every segment in `self.segments` match
     /// `strategy` and `expected_schema_generation`.
+    ///
+    /// `default_schema_id` and per-segment `schema_id` are descriptive metadata
+    /// not enforced by `verify_strategy`; callers that require a specific schema
+    /// identifier must verify them explicitly.
     ///
     /// For multi-generation segment sets where older sealed segments use a prior
     /// `framing` or `schema_generation`, use [`Manifest::verify_defaults`] paired

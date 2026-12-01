@@ -145,6 +145,7 @@ fn seed_fuzz_corpus() {
     let write_to_disk = std::env::var("SEED_FUZZ_CORPUS").ok().as_deref() == Some("1");
     let mut plain_seeds: Vec<(String, Vec<u8>)> = Vec::new();
     let mut checksum_seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut manifest_seeds: Vec<(String, Vec<u8>)> = Vec::new();
 
     // 1. Golden `tests/corpus/*.hex` files decoded to raw wire bytes.
     let corpus_dir = Path::new("tests/corpus");
@@ -193,9 +194,15 @@ fn seed_fuzz_corpus() {
         plain_table_stream,
     ));
 
-    // Valid encoded Manifest seed for `Manifest::decode` fuzzing (covers Sealed
-    // with content_hash, Sealed without content_hash, and Active entries).
+    // Valid encoded Manifest seeds (empty, active, sealed len-only, sealed with
+    // content_hash, multi-segment with sequence_range/frame_count/metadata, and
+    // multi-generation heterogeneous profiles).
+    let plain_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::None, 0);
+    let xxh64_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::XxHash64, 8);
     let crc32_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Crc32, 4);
+    let crc16_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Crc16, 2);
+    let custom_profile = FramingProfile::new(FRAMING_GENERATION_V2, ChecksumAlgoId::Custom(128), 4);
+
     let mut manifest = Manifest::new("flatstream.fuzz.seed", crc32_profile, 1);
     manifest.default_schema_id = "telemetry.v1".to_owned();
     manifest.add_active_segment(1, "00000001.seg").unwrap();
@@ -213,25 +220,103 @@ fn seed_fuzz_corpus() {
     manifest.add_active_segment(3, "00000003.seg").unwrap();
     let manifest_bytes = manifest.encode().unwrap();
     assert_eq!(Manifest::decode(&manifest_bytes).unwrap(), manifest);
-    plain_seeds.push(("manifest_valid_v1.bin".to_string(), manifest_bytes));
+    plain_seeds.push(("manifest_valid_v1.bin".to_string(), manifest_bytes.clone()));
+    manifest_seeds.push(("manifest_valid_v1.bin".to_string(), manifest_bytes));
+
+    let empty_manifest = Manifest::new("app", plain_profile, 1);
+    let empty_manifest_bytes = empty_manifest.encode().unwrap();
+    assert_eq!(
+        Manifest::decode(&empty_manifest_bytes).unwrap(),
+        empty_manifest
+    );
+    manifest_seeds.push(("manifest_empty.bin".to_string(), empty_manifest_bytes));
+
+    let mut active_manifest = Manifest::new("app.active", xxh64_profile, 1);
+    active_manifest.default_schema_id = "telemetry.v1".to_owned();
+    active_manifest
+        .add_active_segment(0, "00000000.seg")
+        .unwrap();
+    let active_manifest_bytes = active_manifest.encode().unwrap();
+    assert_eq!(
+        Manifest::decode(&active_manifest_bytes).unwrap(),
+        active_manifest
+    );
+    manifest_seeds.push((
+        "manifest_active_single.bin".to_string(),
+        active_manifest_bytes,
+    ));
 
     let mut tag1_manifest = Manifest::new("app", crc32_profile, 1);
     tag1_manifest.add_active_segment(1, "00000001.seg").unwrap();
     tag1_manifest.seal_segment(1, 64, None).unwrap();
-    plain_seeds.push((
-        "manifest_sealed_tag1.bin".to_string(),
-        tag1_manifest.encode().unwrap(),
-    ));
+    let tag1_bytes = tag1_manifest.encode().unwrap();
+    assert_eq!(Manifest::decode(&tag1_bytes).unwrap(), tag1_manifest);
+    plain_seeds.push(("manifest_sealed_tag1.bin".to_string(), tag1_bytes.clone()));
+    manifest_seeds.push(("manifest_sealed_len_only.bin".to_string(), tag1_bytes));
 
     let mut tag2_manifest = Manifest::new("app", crc32_profile, 1);
     tag2_manifest.add_active_segment(1, "00000001.seg").unwrap();
     tag2_manifest
         .seal_segment(1, 64, Some(0xCBF4_3926))
         .unwrap();
-    plain_seeds.push((
-        "manifest_sealed_tag2.bin".to_string(),
-        tag2_manifest.encode().unwrap(),
-    ));
+    let tag2_bytes = tag2_manifest.encode().unwrap();
+    assert_eq!(Manifest::decode(&tag2_bytes).unwrap(), tag2_manifest);
+    plain_seeds.push(("manifest_sealed_tag2.bin".to_string(), tag2_bytes.clone()));
+    manifest_seeds.push(("manifest_sealed_with_hash.bin".to_string(), tag2_bytes));
+
+    let mut full_multi = Manifest::new("flatstream.journal", crc32_profile, 2);
+    full_multi.default_schema_id = "telemetry.v2".to_owned();
+    {
+        let seg0 = full_multi.add_active_segment(10, "00000010.seg").unwrap();
+        seg0.sequence_range = Some(SequenceRange::new(0, 99).unwrap());
+        seg0.frame_count = Some(100);
+        seg0.metadata = b"sealed-hash-meta".to_vec();
+        full_multi
+            .seal_segment(10, 4096, Some(0xDEAD_BEEF))
+            .unwrap();
+    }
+    {
+        let seg1 = full_multi.add_active_segment(11, "00000011.seg").unwrap();
+        seg1.frame_count = Some(42);
+        seg1.metadata = b"sealed-len-meta".to_vec();
+        full_multi.seal_segment(11, 2048, None).unwrap();
+    }
+    {
+        let seg2 = full_multi.add_active_segment(12, "00000012.seg").unwrap();
+        seg2.sequence_range = Some(SequenceRange::new(100, 125).unwrap());
+        seg2.metadata = b"active-meta".to_vec();
+    }
+    let full_multi_bytes = full_multi.encode().unwrap();
+    assert_eq!(Manifest::decode(&full_multi_bytes).unwrap(), full_multi);
+    manifest_seeds.push(("manifest_multi_full.bin".to_string(), full_multi_bytes));
+
+    let mut multi_gen = Manifest::new("flatstream.multigen", crc32_profile, 2);
+    multi_gen.default_schema_id = "schema.v2".to_owned();
+    {
+        let mut legacy = SegmentEntry::new_active(1, "00000001.seg", crc16_profile, 1);
+        legacy.schema_id = "schema.v1".to_owned();
+        legacy.state = SegmentState::Sealed {
+            byte_len: 512,
+            content_hash: Some(0x1234_5678),
+        };
+        legacy.sequence_range = Some(SequenceRange::new(0, 7).unwrap());
+        legacy.frame_count = Some(8);
+        legacy.metadata = b"legacy-crc16".to_vec();
+        multi_gen.add_segment(legacy).unwrap();
+    }
+    {
+        let mut custom = SegmentEntry::new_active(2, "00000002.seg", custom_profile, 1);
+        custom.state = SegmentState::Sealed {
+            byte_len: 1024,
+            content_hash: None,
+        };
+        custom.metadata = b"custom-algo".to_vec();
+        multi_gen.add_segment(custom).unwrap();
+    }
+    multi_gen.add_active_segment(3, "00000003.seg").unwrap();
+    let multi_gen_bytes = multi_gen.encode().unwrap();
+    assert_eq!(Manifest::decode(&multi_gen_bytes).unwrap(), multi_gen);
+    manifest_seeds.push(("manifest_multi_generation.bin".to_string(), multi_gen_bytes));
 
     #[cfg(feature = "xxhash")]
     push_checksum_telemetry_seeds(
@@ -281,17 +366,23 @@ fn seed_fuzz_corpus() {
 
     assert!(!plain_seeds.is_empty());
     assert!(!checksum_seeds.is_empty());
+    assert!(!manifest_seeds.is_empty());
 
     if write_to_disk {
         let deframe_dir = Path::new("fuzz/corpus/deframe_fuzzer");
         let checksum_dir = Path::new("fuzz/corpus/deframe_checksum_fuzzer");
+        let manifest_dir = Path::new("fuzz/corpus/manifest_fuzzer");
         fs::create_dir_all(deframe_dir).unwrap();
         fs::create_dir_all(checksum_dir).unwrap();
+        fs::create_dir_all(manifest_dir).unwrap();
         for (name, bytes) in &plain_seeds {
             fs::write(deframe_dir.join(name), bytes).unwrap();
         }
         for (name, bytes) in &checksum_seeds {
             fs::write(checksum_dir.join(name), bytes).unwrap();
+        }
+        for (name, bytes) in &manifest_seeds {
+            fs::write(manifest_dir.join(name), bytes).unwrap();
         }
     }
 }
